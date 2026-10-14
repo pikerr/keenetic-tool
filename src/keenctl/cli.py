@@ -9,6 +9,8 @@ from typing import Any
 
 from agent_cli_base import (
     Credentials,
+    DeviceProfile,
+    DeviceRegistry,
     ExitCode,
     check_skill_hint,
     install_skill,
@@ -68,6 +70,56 @@ def _output(data: Any, raw_json: bool = False, fields: str | None = None) -> Non
         print(text)
     else:
         print(str(data))
+
+
+def _format_router_table(profiles: list[dict[str, Any]], is_tty: bool = True) -> None:
+    if not profiles:
+        print("No router profiles registered. Use 'keen router add <name> --host <host>' to add one.")
+        return
+
+    bold = "\033[1m" if is_tty else ""
+    dim = "\033[2m" if is_tty else ""
+    green = "\033[32m" if is_tty else ""
+    reset = "\033[0m" if is_tty else ""
+
+    header = f"{'ROUTER':<16} {'HOST':<28} {'USER':<10} {'ALIASES':<22} {'STATUS'}"
+    print(f"{bold}{header}{reset}")
+    print(f"{dim}{'-' * 84}{reset}")
+
+    for p in profiles:
+        active = p.get("active", False)
+        marker = "* " if active else "  "
+        name = marker + p.get("name", "")
+        host = p.get("host", "")
+        user = p.get("user", "")
+        aliases = ", ".join(p.get("aliases", []))
+        status_str = f"{green}active{reset}" if active else ""
+        row = f"{name:<16} {host:<28} {user:<10} {aliases:<22} {status_str}"
+        print(row)
+
+
+def _bootstrap_default_registry(registry: DeviceRegistry) -> None:
+    """Bootstrap registry from existing ~/.config/keenctl/.env if routers.json doesn't exist."""
+    if registry.file_path.is_file():
+        return
+    env_host = os.getenv("KEENETIC_HOST")
+    env_user = os.getenv("KEENETIC_USER", "admin")
+    if env_host:
+        p_name = "relay" if "relay" in env_host.lower() else "default"
+        aliases = ["relay", "extra", "10.122"] if p_name == "relay" else ["default"]
+        profile = DeviceProfile(
+            name=p_name,
+            host=env_host,
+            user=env_user,
+            description="Default router from .env",
+            aliases=aliases,
+        )
+        registry.add(profile, make_active=True)
+        env_pass = os.getenv("KEENETIC_PASSWORD")
+        if env_pass:
+            creds = Credentials(service="keenctl")
+            creds.set(f"{env_user}@{env_host}", env_pass)
+            creds.set(p_name, env_pass)
 
 
 def _format_log_line(entry: dict[str, Any], is_tty: bool = True) -> str:
@@ -312,7 +364,14 @@ def _format_doctor_report(diag: dict[str, Any], is_tty: bool = True) -> None:
     uptime_hrs = f"{uptime_s // 3600}h {(uptime_s % 3600) // 60}m"
 
 
+    target = diag.get("_target") or {}
+    target_host = target.get("host") or ""
+    target_prof = target.get("profile") or ""
+    target_str = f"Target: {bold}{target_host}{reset}" + (f" ({target_prof})" if target_prof else "")
+
     print(f"{bold}=== Keenetic Diagnostic Report ==={reset}")
+    if target_host:
+        print(target_str)
     print(f"Device: {bold}{dev_name or model}{reset} ({model}, KeeneticOS {release})  Uptime: {uptime_hrs}")
     print(f"Overall Health: {status_tag}\n")
 
@@ -939,7 +998,13 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     i = 0
     while i < len(pass_norm):
         arg = pass_norm[i]
-        if arg in ("--json", "--password-stdin", "--ssl", "--https"):
+        if arg.startswith("@") and len(arg) > 1:
+            global_args.extend(["--router", arg[1:]])
+            i += 1
+        elif arg in ("-R", "--router") and i + 1 < len(pass_norm):
+            global_args.extend(["--router", pass_norm[i + 1]])
+            i += 2
+        elif arg in ("--json", "--password-stdin", "--ssl", "--https"):
             global_args.append(arg)
             i += 1
         elif arg in ("-H", "--host", "-u", "--user", "--timeout", "--fields") and i + 1 < len(pass_norm):
@@ -964,10 +1029,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Lightweight RCI control plane for Keenetic routers",
     )
     parser.add_argument(
+        "--router",
+        "-R",
+        default=None,
+        help="Target router profile name or alias (e.g. site-110, relay, @110)",
+    )
+    parser.add_argument(
         "--host",
         "-H",
-        default=os.getenv("KEENETIC_HOST", "192.168.1.1"),
-        help="Router IP, domain, or full URL (default: $KEENETIC_HOST or 192.168.1.1)",
+        default=None,
+        help="Router IP, domain, or full URL (default: active profile, $KEENETIC_HOST, or 192.168.1.1)",
     )
     parser.add_argument(
         "--ssl",
@@ -981,8 +1052,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--user",
         "-u",
-        default=os.getenv("KEENETIC_USER", "admin"),
-        help="Router admin username (default: $KEENETIC_USER or admin)",
+        default=None,
+        help="Router admin username (default: profile user, $KEENETIC_USER, or admin)",
     )
     parser.add_argument(
         "-p",
@@ -1291,6 +1362,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target agent environments",
     )
 
+    # router (manage router profiles and targets)
+    router_p = subparsers.add_parser("router", aliases=["profile"], help="Manage router profiles and targets")
+    router_sub = router_p.add_subparsers(dest="router_action", required=False)
+
+    router_list_p = router_sub.add_parser("list", help="List registered router profiles")
+
+    router_use_p = router_sub.add_parser("use", help="Switch active default router profile")
+    router_use_p.add_argument("target", help="Router profile name or alias to activate")
+
+    router_add_p = router_sub.add_parser("add", help="Add or update a router profile")
+    router_add_p.add_argument("name", help="Profile name (e.g. site-110, relay)")
+    router_add_p.add_argument("target_host", nargs="?", default=None, help="Router IP, domain, or URL")
+    router_add_p.add_argument("--aliases", "-a", default="", help="Comma-separated aliases (e.g. 110,10.110)")
+    router_add_p.add_argument("--description", "-d", default="", help="Profile description")
+    router_add_p.add_argument("--active", action="store_true", help="Set as active profile immediately")
+
+    router_rm_p = router_sub.add_parser("remove", aliases=["rm"], help="Remove a router profile")
+    router_rm_p.add_argument("name", help="Profile name to remove")
+
     return parser
 
 
@@ -1302,8 +1392,11 @@ def main() -> None:
     args = parser.parse_args(normalized_argv)
     _CURRENT_FIELDS = getattr(args, "fields", None)
 
+    registry = DeviceRegistry(service="keenctl")
+    _bootstrap_default_registry(registry)
+
     # Passive skill hint for AI coding agents
-    if args.command != "skill":
+    if args.command not in ("skill", "router", "profile"):
         hint = check_skill_hint(app_name="keenctl", app_command="keenctl", app_version="0.1.0")
         if hint and not getattr(args, "quiet", False):
             print(hint, file=sys.stderr)
@@ -1336,13 +1429,80 @@ def main() -> None:
                 print(f"keenctl skill installed to: {', '.join(written_str)}", file=sys.stderr)
         return
 
+    # Handle built-in router subcommand without connecting to router
+    if args.command in ("router", "profile"):
+        action = getattr(args, "router_action", None) or "list"
+        if action == "list":
+            profiles = registry.list()
+            if args.json or not sys.stdout.isatty():
+                _output(profiles, raw_json=True)
+            else:
+                _format_router_table(profiles, is_tty=True)
+        elif action == "use":
+            try:
+                prof = registry.set_active(args.target)
+                if args.json:
+                    _output({"active": prof.name, "host": prof.host}, raw_json=True)
+                else:
+                    print(f"Active router set to: {prof.name} ({prof.host})", file=sys.stderr)
+            except Exception as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(ExitCode.VALIDATION_ERROR)
+        elif action == "add":
+            host_val = getattr(args, "target_host", None) or getattr(args, "host", None)
+            if not host_val:
+                print("Error: Router host is required (e.g. 'keen router add site-110 10.110.1.1')", file=sys.stderr)
+                sys.exit(ExitCode.VALIDATION_ERROR)
+            aliases = [a.strip() for a in args.aliases.split(",") if a.strip()]
+            user_val = getattr(args, "user", None) or "admin"
+            new_prof = DeviceProfile(
+                name=args.name,
+                host=host_val,
+                user=user_val,
+                description=args.description,
+                aliases=aliases,
+            )
+            registry.add(new_prof, make_active=args.active)
+            if args.json:
+                _output(new_prof.to_dict(), raw_json=True)
+            else:
+                print(f"Router profile '{args.name}' ({host_val}) registered.", file=sys.stderr)
+        elif action in ("remove", "rm"):
+            removed = registry.remove(args.name)
+            if not removed:
+                print(f"Error: Router profile '{args.name}' not found.", file=sys.stderr)
+                sys.exit(ExitCode.NOT_FOUND)
+            if args.json:
+                _output({"removed": args.name}, raw_json=True)
+            else:
+                print(f"Router profile '{args.name}' removed.", file=sys.stderr)
+        return
+
+    # Target router resolution
+    target_query = getattr(args, "router", None) or getattr(args, "host", None)
+    target_prof = registry.resolve(target_query)
+
+    effective_host = (
+        getattr(args, "host", None)
+        or (target_prof.host if target_prof else None)
+        or os.getenv("KEENETIC_HOST")
+        or "192.168.1.1"
+    )
+    effective_user = (
+        getattr(args, "user", None)
+        or (target_prof.user if target_prof else None)
+        or os.getenv("KEENETIC_USER")
+        or "admin"
+    )
+    effective_ssl = getattr(args, "ssl", False) or (target_prof.ssl if target_prof and target_prof.ssl is not None else False)
+
     if args.password_stdin:
         password = sys.stdin.readline().strip()
     elif args.ask_pass:
         import getpass
 
         if sys.stdin.isatty():
-            password = getpass.getpass(f"Password for {args.user}@{args.host}: ")
+            password = getpass.getpass(f"Password for {effective_user}@{effective_host}: ")
         else:
             print("Error: -p/--ask-pass requires an interactive terminal", file=sys.stderr)
             sys.exit(1)
@@ -1350,13 +1510,18 @@ def main() -> None:
         password = os.getenv("KEENETIC_PASSWORD", "")
         if not password:
             creds = Credentials(service="keenctl", env_var="KEENETIC_PASSWORD")
-            password = creds.get(args.user) or ""
+            password = (
+                creds.get(f"{effective_user}@{effective_host}")
+                or (creds.get(target_prof.name) if target_prof else None)
+                or creds.get(effective_user)
+                or ""
+            )
 
     client = KeeneticClient(
-        host=args.host,
-        user=args.user,
+        host=effective_host,
+        user=effective_user,
         password=password,
-        ssl=args.ssl,
+        ssl=effective_ssl,
         timeout=args.timeout,
     )
 
@@ -1402,6 +1567,11 @@ def main() -> None:
             except Exception:
                 pass
             summary = {
+                "_target": {
+                    "profile": target_prof.name if target_prof else None,
+                    "host": client.host,
+                    "user": client.user,
+                },
                 "model": ver_info.get("model"),
                 "release": ver_info.get("release"),
                 "device_name": ver_info.get("device"),
@@ -1434,10 +1604,17 @@ def main() -> None:
 
         elif args.command == "doctor":
             diag = client.diagnose()
+            diag["_target"] = {
+                "profile": target_prof.name if target_prof else None,
+                "host": client.host,
+                "user": client.user,
+            }
             if args.json or not sys.stdout.isatty():
                 _output(diag, raw_json=True)
             else:
                 _format_doctor_report(diag, is_tty=True)
+            if diag.get("status") == "critical":
+                sys.exit(ExitCode.PROVIDER_ERROR)
 
 
         elif args.command == "backup":

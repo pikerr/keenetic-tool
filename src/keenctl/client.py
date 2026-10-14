@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import ipaddress
 import json
@@ -258,6 +259,9 @@ class KeeneticClient:
         elif "Name or service not known" in err_str or "gaierror" in err_str or "Temporary failure in name resolution" in err_str:
             msg = f"Could not resolve router hostname '{self.host}'"
             hint = "DNS resolution failed. Check your DNS resolver, internet access, or router domain name."
+        else:
+            msg = f"Transport error communicating with {self.host}: {err_str}"
+            hint = "Check router connectivity and status."
         # Invalidate scheme cache on transport failure so fresh probe can occur next time
         try:
             schemes_file = self.cache_dir / "schemes.json"
@@ -373,32 +377,38 @@ class KeeneticClient:
         clean_path = path.lstrip("/")
         url = f"{self.host}/rci/{clean_path}" if clean_path else f"{self.host}/rci/"
 
-        try:
-            resp = self._client.request(method, url, json=json_body)
-
-            # Lazy re-authentication on expired 300s window (401 Unauthorized)
-            if resp.status_code == 401 and retry_auth:
-                self.authenticate()
+        for attempt in range(2):
+            try:
                 resp = self._client.request(method, url, json=json_body)
 
-            if resp.status_code == 401:
-                raise KeeneticAuthError(
-                    message=f"Rejected credentials for user '{self.user}' at {self.host}",
-                    hint="Router rejected credentials. Check KEENETIC_USER and KEENETIC_PASSWORD.",
-                    user=self.user,
-                    host=self.host,
-                )
+                # Lazy re-authentication on expired 300s window (401 Unauthorized)
+                if resp.status_code == 401 and retry_auth:
+                    self.authenticate()
+                    resp = self._client.request(method, url, json=json_body)
 
-            resp.raise_for_status()
+                if resp.status_code == 401:
+                    raise KeeneticAuthError(
+                        message=f"Rejected credentials for user '{self.user}' at {self.host}",
+                        hint="Router rejected credentials. Check KEENETIC_USER and KEENETIC_PASSWORD.",
+                        user=self.user,
+                        host=self.host,
+                    )
 
-            if not resp.content:
-                return {}
+                resp.raise_for_status()
 
-            return resp.json()
-        except httpx.HTTPStatusError as exc:
-            raise self._parse_http_error(exc, clean_path) from exc
-        except httpx.RequestError as exc:
-            raise self._parse_transport_error(exc) from exc
+                if not resp.content:
+                    return {}
+
+                return resp.json()
+            except httpx.HTTPStatusError as exc:
+                raise self._parse_http_error(exc, clean_path) from exc
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:
+                if attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                raise self._parse_transport_error(exc) from exc
+            except httpx.RequestError as exc:
+                raise self._parse_transport_error(exc) from exc
 
     def get(self, path: str) -> Any:
         """Read operational state or configuration branch via RCI GET."""
@@ -462,7 +472,11 @@ class KeeneticClient:
         """Reboot the router (system reboot)."""
         return self.cmd("system reboot")
 
-    def get_interfaces(self, active_only: bool = False) -> list[dict[str, Any]]:
+    def get_interfaces(
+        self,
+        active_only: bool = False,
+        type_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Query and format interface states from show/interface."""
         raw = self.get("show/interface")
         res = []
@@ -470,13 +484,16 @@ class KeeneticClient:
             for name, data in raw.items():
                 if not isinstance(data, dict):
                     continue
+                itype = data.get("type") or data.get("interface-type") or ""
+                if type_filter and type_filter.lower() not in itype.lower():
+                    continue
                 state = data.get("state", "down")
                 link = data.get("link", "down")
                 if active_only and (state != "up" and link != "up"):
                     continue
                 res.append({
                     "name": name,
-                    "type": data.get("type") or data.get("interface-type") or "",
+                    "type": itype,
                     "state": state,
                     "link": link,
                     "ip": data.get("address"),
@@ -484,6 +501,117 @@ class KeeneticClient:
                     "description": data.get("description", ""),
                 })
         return res
+
+    def get_wireguard_interfaces(self) -> list[dict[str, Any]]:
+        """Query all WireGuard / AmneziaWG interfaces, peers, runtime status and metrics."""
+        raw_status = self.get("show/interface")
+        if not isinstance(raw_status, dict):
+            return []
+
+        cfg_map: dict[str, Any] = {}
+        try:
+            cfg_data = self.get("interface")
+            if isinstance(cfg_data, dict):
+                cfg_map = cfg_data
+        except Exception:
+            cfg_map = {}
+
+        results: list[dict[str, Any]] = []
+        for name, data in raw_status.items():
+            if not isinstance(data, dict):
+                continue
+            itype = str(data.get("type") or data.get("interface-type") or "")
+            if itype.lower() != "wireguard" and not name.lower().startswith("wireguard") and "wireguard" not in data:
+                continue
+
+            wg_status = data.get("wireguard") if isinstance(data.get("wireguard"), dict) else {}
+            iface_cfg = cfg_map.get(name) if isinstance(cfg_map.get(name), dict) else {}
+            cfg_wg = iface_cfg.get("wireguard") if isinstance(iface_cfg.get("wireguard"), dict) else {}
+
+            asc = cfg_wg.get("asc") or wg_status.get("asc")
+            is_amnezia = bool(asc)
+
+            cfg_peers = cfg_wg.get("peer")
+            if isinstance(cfg_peers, dict):
+                cfg_peers = [cfg_peers]
+            elif not isinstance(cfg_peers, list):
+                cfg_peers = []
+
+            raw_peers = wg_status.get("peer", [])
+            if isinstance(raw_peers, dict):
+                raw_peers = [raw_peers]
+            elif not isinstance(raw_peers, list):
+                raw_peers = []
+
+            parsed_peers: list[dict[str, Any]] = []
+            for p in raw_peers:
+                if not isinstance(p, dict):
+                    continue
+                pub_key = p.get("public-key") or p.get("key") or ""
+
+                matching_cfg_peer = None
+                for cp in cfg_peers:
+                    if isinstance(cp, dict) and (cp.get("key") == pub_key or cp.get("public-key") == pub_key):
+                        matching_cfg_peer = cp
+                        break
+
+                desc = p.get("description") or (matching_cfg_peer.get("comment") if matching_cfg_peer else "") or ""
+
+                cfg_endpoint = None
+                if matching_cfg_peer:
+                    ep_obj = matching_cfg_peer.get("endpoint")
+                    if isinstance(ep_obj, dict):
+                        cfg_endpoint = ep_obj.get("address")
+                    elif isinstance(ep_obj, str):
+                        cfg_endpoint = ep_obj
+
+                remote_addr = p.get("remote-endpoint-address")
+                remote_port = p.get("remote-port")
+                if cfg_endpoint:
+                    endpoint = cfg_endpoint
+                elif remote_addr and remote_port:
+                    endpoint = f"{remote_addr}:{remote_port}"
+                elif remote_addr:
+                    endpoint = str(remote_addr)
+                elif p.get("endpoint"):
+                    endpoint = str(p.get("endpoint"))
+                else:
+                    endpoint = "-"
+
+                parsed_peers.append({
+                    "public_key": pub_key,
+                    "description": desc,
+                    "endpoint": endpoint,
+                    "remote_ip": remote_addr,
+                    "remote_port": remote_port,
+                    "online": bool(p.get("online", False)),
+                    "last_handshake": p.get("last-handshake"),
+                    "rx_bytes": p.get("rxbytes", 0),
+                    "tx_bytes": p.get("txbytes", 0),
+                    "enabled": bool(p.get("enabled", True)),
+                })
+
+            results.append({
+                "name": name,
+                "description": data.get("description", ""),
+                "state": data.get("state", "down"),
+                "link": data.get("link", "down"),
+                "ip": data.get("address"),
+                "mask": data.get("mask"),
+                "mtu": data.get("mtu"),
+                "security_level": data.get("security-level", "private"),
+                "global": bool(data.get("global", False)),
+                "priority": data.get("priority"),
+                "is_amnezia": is_amnezia,
+                "asc_params": asc if isinstance(asc, dict) else None,
+                "listen_port": wg_status.get("listen-port"),
+                "public_key": wg_status.get("public-key", ""),
+                "peers": parsed_peers,
+            })
+
+        results.sort(key=lambda x: x["name"])
+        return results
+
 
     def get_routes(self) -> list[dict[str, Any]]:
         """Query and format routing table from show/ip/route."""
@@ -612,17 +740,49 @@ class KeeneticClient:
         """Perform comprehensive network and router health inspection."""
         issues: list[dict[str, Any]] = []
 
-        # 1. System info
-        sys_info: dict[str, Any] = {}
-        ver_info: dict[str, Any] = {}
-        try:
-            sys_info = self.get("show/system")
-        except Exception:
-            pass
-        try:
-            ver_info = self.get("show/version")
-        except Exception:
-            pass
+        # Fetch diagnostics in parallel
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+            fut_sys = executor.submit(lambda: self.get("show/system"))
+            fut_ver = executor.submit(lambda: self.get("show/version"))
+            fut_net = executor.submit(lambda: self.get("show/internet/status"))
+            fut_conn = executor.submit(lambda: self.get_conntrack(unreplied_only=True))
+            fut_logs = executor.submit(lambda: self.get_log(lines=150))
+            fut_hosts = executor.submit(lambda: self.get_hosts())
+            fut_wifi = executor.submit(lambda: self.get_wifi_associations())
+            fut_svcs = executor.submit(lambda: self.get_services(all_services=True))
+
+            try:
+                sys_info = fut_sys.result()
+            except Exception:
+                sys_info = {}
+            try:
+                ver_info = fut_ver.result()
+            except Exception:
+                ver_info = {}
+            try:
+                net_info = fut_net.result()
+            except Exception:
+                net_info = {}
+            try:
+                unreplied = fut_conn.result()
+            except Exception:
+                unreplied = []
+            try:
+                recent_logs = fut_logs.result()
+            except Exception:
+                recent_logs = []
+            try:
+                all_hosts = fut_hosts.result()
+            except Exception:
+                all_hosts = []
+            try:
+                stations = fut_wifi.result()
+            except Exception:
+                stations = []
+            try:
+                service_list = fut_svcs.result()
+            except Exception:
+                service_list = []
 
         raw_up = sys_info.get("uptime", 0)
         try:
@@ -631,6 +791,7 @@ class KeeneticClient:
             up_int = 0
 
         system_summary = {
+            "target_host": self.host,
             "model": ver_info.get("model") or "Keenetic",
             "release": ver_info.get("release") or "",
             "device_name": ver_info.get("device") or "",
@@ -639,14 +800,7 @@ class KeeneticClient:
             "memory": sys_info.get("memory") or "",
         }
 
-
         # 2. Internet and Gateway
-        net_info: dict[str, Any] = {}
-        try:
-            net_info = self.get("show/internet/status")
-        except Exception:
-            pass
-
         internet_ok = net_info.get("internet", False) if isinstance(net_info, dict) else False
         gw_accessible = net_info.get("gateway-accessible", True) if isinstance(net_info, dict) else True
         dns_accessible = net_info.get("dns-accessible", True) if isinstance(net_info, dict) else True
@@ -685,7 +839,6 @@ class KeeneticClient:
         # 3. Dead / Unreplied Conntrack entries
         grouped_unreplied: list[dict[str, Any]] = []
         try:
-            unreplied = self.get_conntrack(unreplied_only=True)
             grouped_unreplied = group_unreplied_conntrack(unreplied)
             for g in grouped_unreplied:
                 pkts = g.get("packets", 0)
@@ -711,12 +864,6 @@ class KeeneticClient:
             pass
 
         # 4. Client stability & Flapping heuristics from recent logs
-        recent_logs: list[dict[str, Any]] = []
-        try:
-            recent_logs = self.get_log(lines=150)
-        except Exception:
-            pass
-
         mac_events: dict[str, int] = {}
         for log_entry in recent_logs:
             msg = log_entry.get("message", "")
@@ -731,7 +878,6 @@ class KeeneticClient:
                         mac = part.strip(".,;:\"'()").lower()
                         mac_events[mac] = mac_events.get(mac, 0) + 1
 
-        all_hosts = self.get_hosts()
         hosts_map = {h["mac"].lower(): h for h in all_hosts if h.get("mac")}
 
         for mac, cnt in mac_events.items():
@@ -749,21 +895,17 @@ class KeeneticClient:
                 })
 
         # 5. Wi-Fi signal issues
-        try:
-            stations = self.get_wifi_associations()
-            for st in stations:
-                rssi = st.get("rssi")
-                if rssi is not None and rssi < -82:
-                    issues.append({
-                        "category": "clients",
-                        "severity": "info",
-                        "title": f"Weak Wi-Fi signal: {st.get('name') or st.get('mac')} ({rssi} dBm)",
-                        "description": f"Station {st.get('ip') or st.get('mac')} has low signal ({rssi} dBm) on {st.get('ap')}.",
-                        "recommendation": "Move client closer to router or add an extender.",
-                        "entities": [st.get("mac", "")],
-                    })
-        except Exception:
-            pass
+        for st in stations:
+            rssi = st.get("rssi")
+            if rssi is not None and rssi < -82:
+                issues.append({
+                    "category": "clients",
+                    "severity": "info",
+                    "title": f"Weak Wi-Fi signal: {st.get('name') or st.get('mac')} ({rssi} dBm)",
+                    "description": f"Station {st.get('ip') or st.get('mac')} has low signal ({rssi} dBm) on {st.get('ap')}.",
+                    "recommendation": "Move client closer to router or add an extender.",
+                    "entities": [st.get("mac", "")],
+                })
 
         # 6. System Log Errors
         err_entries = [
@@ -782,9 +924,7 @@ class KeeneticClient:
             })
 
         # 7. Management and network service security checks
-        service_list: list[dict[str, Any]] = []
         try:
-            service_list = self.get_services(all_services=True)
             for svc in service_list:
                 if not svc.get("enabled"):
                     continue
@@ -884,6 +1024,10 @@ class KeeneticClient:
 
         return {
             "status": overall_status,
+            "_target": {
+                "host": self.host,
+                "user": self.user,
+            },
             "system": system_summary,
             "checks": checks,
             "issues": issues,
@@ -1580,6 +1724,503 @@ class KeeneticClient:
             return [s for s in services if s.get("category") != "network"]
         return services
 
+    # --- Client / Host DHCP Management ---
+
+    def register_host(
+        self,
+        mac: str,
+        name: str | None = None,
+        ip: str | None = None,
+        policy: str | None = None,
+    ) -> dict[str, Any]:
+        """Register host with optional friendly name, static DHCP IP, and routing policy."""
+        clean_mac = mac.strip().lower()
+        res: dict[str, Any] = {"mac": clean_mac, "actions": []}
+
+        # 1. Name registration
+        if name:
+            clean_name = name.strip()
+            self.post("known/host", {clean_name: {"mac": clean_mac}})
+            res["name"] = clean_name
+            res["actions"].append("name")
+
+        # 2. Static DHCP reservation
+        if ip:
+            clean_ip = ip.strip()
+            self.post("ip/dhcp/host", [{"mac": clean_mac, "ip": clean_ip}])
+            res["ip"] = clean_ip
+            res["actions"].append("dhcp")
+
+        # 3. Hotspot permit
+        self.cmd(f"ip hotspot host {clean_mac} permit")
+        res["actions"].append("permit")
+
+        # 4. Policy assignment
+        if policy:
+            clean_pol = policy.strip()
+            self.cmd(f"ip hotspot host {clean_mac} policy {clean_pol}")
+            res["policy"] = clean_pol
+            res["actions"].append("policy")
+
+        return res
+
+    def unregister_host(self, mac: str) -> dict[str, Any]:
+        """Unregister host from known/hotspot list and remove static DHCP reservation."""
+        clean_mac = mac.strip().lower()
+        actions = []
+
+        # Find and remove from known/host
+        try:
+            known = self.get("known/host")
+            if isinstance(known, dict):
+                for name, details in known.items():
+                    if isinstance(details, dict) and details.get("mac", "").lower() == clean_mac:
+                        self.post("known/host", {name: {"no": True}})
+                        actions.append(f"removed known host '{name}'")
+        except Exception:
+            pass
+
+        # Remove DHCP static reservation
+        try:
+            self.post("ip/dhcp/host", [{"mac": clean_mac, "no": True}])
+            actions.append("removed static dhcp")
+        except Exception:
+            pass
+
+        # Remove hotspot permit / policy
+        try:
+            self.cmd(f"no ip hotspot host {clean_mac}")
+            actions.append("removed hotspot policy & permit")
+        except Exception:
+            pass
+
+        return {"mac": clean_mac, "actions": actions}
+
+    def set_host_policy(self, mac_or_ip: str, policy: str | None) -> dict[str, Any]:
+        """Assign or unassign a host to a routing policy (or Main policy if None)."""
+        target = mac_or_ip.strip().lower()
+        mac = target
+
+        # Resolve IP to MAC if an IP address was passed
+        if "." in target or ":" in target and len(target) > 17:
+            hosts = self.get_hosts()
+            found_mac = None
+            for h in hosts:
+                if h.get("ip") == target:
+                    found_mac = h.get("mac")
+                    break
+            if found_mac:
+                mac = found_mac.lower()
+            else:
+                raise KeeneticCommandError(f"Could not resolve IP address '{target}' to a MAC address.")
+
+        if policy and policy.lower() not in ("main", "none", "default"):
+            self.cmd(f"ip hotspot host {mac} policy {policy.strip()}")
+            return {"mac": mac, "policy": policy.strip()}
+        else:
+            self.cmd(f"no ip hotspot host {mac} policy")
+            return {"mac": mac, "policy": "Main"}
+
+    # --- Routing Policy Management ---
+
+    def get_policies_summary(self) -> list[dict[str, Any]]:
+        """Return a clean, compact summary of routing policies, interface priorities, active gateways, and bound clients."""
+        cfg_policies = self.get("ip/policy") or {}
+        show_policies = self.get("show/ip/policy") or {}
+        show_ifaces = self.get("show/interface") or {}
+        hotspot_hosts = self.get_hosts()
+
+        # Map policies to bound clients
+        pol_clients: dict[str, list[dict[str, str]]] = {}
+        for h in hotspot_hosts:
+            p = h.get("policy") or "Main"
+            if p not in pol_clients:
+                pol_clients[p] = []
+            pol_clients[p].append({
+                "ip": h.get("ip") or "",
+                "mac": h.get("mac") or "",
+                "name": h.get("name") or "Unknown",
+            })
+
+        # Collect global/WAN interfaces and determine default WAN order
+        global_ifaces: list[dict[str, Any]] = []
+        if isinstance(show_ifaces, dict):
+            for ifname, ifdata in show_ifaces.items():
+                if not isinstance(ifdata, dict):
+                    continue
+                if ifdata.get("global") or ifdata.get("defaultgw"):
+                    global_ifaces.append({
+                        "name": ifname,
+                        "type": ifdata.get("type") or ifdata.get("interface-type") or "",
+                        "priority": ifdata.get("priority", 0),
+                        "defaultgw": bool(ifdata.get("defaultgw")),
+                        "state": ifdata.get("state", "down"),
+                        "link": ifdata.get("link", "down"),
+                        "ip": ifdata.get("address"),
+                        "description": ifdata.get("description", ""),
+                    })
+        global_ifaces.sort(key=lambda x: x.get("priority", 0), reverse=True)
+
+        main_iface_names = [gi["name"] for gi in global_ifaces]
+        main_active_gw = ""
+        for gi in global_ifaces:
+            if gi.get("defaultgw"):
+                main_active_gw = gi["name"]
+                break
+        if not main_active_gw and global_ifaces:
+            main_active_gw = global_ifaces[0]["name"]
+
+        main_iface_details = []
+        for idx, gi in enumerate(global_ifaces):
+            is_active = (gi["name"] == main_active_gw)
+            main_iface_details.append({
+                "name": gi["name"],
+                "type": gi.get("type", ""),
+                "role": "primary" if idx == 0 else "backup",
+                "active": is_active,
+                "link": gi.get("link", "down"),
+                "state": gi.get("state", "down"),
+                "ip": gi.get("ip"),
+                "description": gi.get("description", ""),
+            })
+
+        result: list[dict[str, Any]] = []
+
+        # Process custom policies
+        if isinstance(cfg_policies, dict):
+            for pol_id, pdata in cfg_policies.items():
+                if not isinstance(pdata, dict):
+                    continue
+                desc = pdata.get("description", "")
+                permits = pdata.get("permit", [])
+                interfaces: list[str] = []
+                denied_interfaces: list[str] = []
+                if isinstance(permits, list):
+                    for perm in permits:
+                        if not isinstance(perm, dict):
+                            continue
+                        ifname = perm.get("interface", "")
+                        if not ifname:
+                            continue
+                        if perm.get("enabled") and not perm.get("no"):
+                            interfaces.append(ifname)
+                        elif perm.get("no") or not perm.get("enabled"):
+                            denied_interfaces.append(ifname)
+
+                # Determine active gateway from show/ip/policy (route4 with 0.0.0.0/0)
+                active_gw = ""
+                pol_runtime = show_policies.get(pol_id) if isinstance(show_policies, dict) else None
+                if isinstance(pol_runtime, dict):
+                    route_info = pol_runtime.get("route4", {})
+                    routes = route_info.get("route", []) if isinstance(route_info, dict) else []
+                    for r in routes:
+                        if isinstance(r, dict) and r.get("destination") == "0.0.0.0/0" and not r.get("rejecting"):
+                            active_gw = r.get("interface") or ""
+                            break
+
+                if not active_gw and interfaces:
+                    for ifn in interfaces:
+                        ifinfo = show_ifaces.get(ifn, {}) if isinstance(show_ifaces, dict) else {}
+                        if ifinfo.get("link") == "up":
+                            active_gw = ifn
+                            break
+                    if not active_gw:
+                        active_gw = interfaces[0]
+
+                interface_details = []
+                for idx, ifname in enumerate(interfaces):
+                    ifinfo = show_ifaces.get(ifn := ifname, {}) if isinstance(show_ifaces, dict) else {}
+                    interface_details.append({
+                        "name": ifname,
+                        "type": ifinfo.get("type") or ifinfo.get("interface-type") or "",
+                        "role": "primary" if idx == 0 else "backup",
+                        "active": (ifname == active_gw),
+                        "link": ifinfo.get("link", "unknown"),
+                        "state": ifinfo.get("state", "unknown"),
+                        "ip": ifinfo.get("address"),
+                        "description": ifinfo.get("description", ""),
+                    })
+
+                for ifname in denied_interfaces:
+                    ifinfo = show_ifaces.get(ifname, {}) if isinstance(show_ifaces, dict) else {}
+                    interface_details.append({
+                        "name": ifname,
+                        "type": ifinfo.get("type") or ifinfo.get("interface-type") or "",
+                        "role": "denied",
+                        "active": False,
+                        "link": ifinfo.get("link", "unknown"),
+                        "state": ifinfo.get("state", "unknown"),
+                        "ip": ifinfo.get("address"),
+                        "description": ifinfo.get("description", ""),
+                    })
+
+                clients_list = pol_clients.get(pol_id, [])
+                result.append({
+                    "id": pol_id,
+                    "description": desc,
+                    "active_gateway": active_gw,
+                    "interfaces": interfaces,
+                    "denied_interfaces": denied_interfaces,
+                    "interface_details": interface_details,
+                    "clients": clients_list,
+                    "clients_count": len(clients_list),
+                })
+
+        # Add Main / default policy summary
+        main_clients = pol_clients.get("Main", [])
+        result.insert(0, {
+            "id": "Main",
+            "description": "Default Main routing policy",
+            "active_gateway": main_active_gw,
+            "interfaces": main_iface_names if main_iface_names else ["(default WAN order)"],
+            "denied_interfaces": [],
+            "interface_details": main_iface_details,
+            "clients": main_clients,
+            "clients_count": len(main_clients),
+        })
+
+        return result
+
+    def create_policy(self, name: str, description: str = "") -> dict[str, Any]:
+        """Create a new policy."""
+        clean_name = name.strip()
+        cmd = f"ip policy {clean_name}"
+        if description:
+            cmd += f" description {description.strip()}"
+        self.cmd(cmd)
+        return {"status": "created", "name": clean_name, "description": description}
+
+    def delete_policy(self, name: str) -> dict[str, Any]:
+        """Delete a routing policy."""
+        clean_name = name.strip()
+        self.cmd(f"no ip policy {clean_name}")
+        return {"status": "deleted", "name": clean_name}
+
+    def policy_enable_interface(self, policy: str, interface: str) -> dict[str, Any]:
+        """Enable (check) an interface in a routing policy."""
+        clean_pol = policy.strip()
+        clean_iface = interface.strip()
+        self.cmd(f"ip policy {clean_pol} permit global {clean_iface}")
+        return {"status": "enabled", "policy": clean_pol, "interface": clean_iface}
+
+    def policy_disable_interface(self, policy: str, interface: str) -> dict[str, Any]:
+        """Disable (uncheck) an interface in a routing policy."""
+        clean_pol = policy.strip()
+        clean_iface = interface.strip()
+        self.cmd(f"no ip policy {clean_pol} permit global {clean_iface}")
+        return {"status": "disabled", "policy": clean_pol, "interface": clean_iface}
+
+    policy_permit_interface = policy_enable_interface
+    policy_deny_interface = policy_disable_interface
+
+    def policy_set_interfaces(self, policy: str, interfaces: list[str]) -> dict[str, Any]:
+        """Set interfaces and their priorities in a routing policy by ordered list."""
+        clean_pol = policy.strip()
+        # In Keenetic RCI, to set the exact ordered permit list, we post to rci/ip/policy/<name>
+        permit_payload = [{"interface": iface.strip(), "enabled": True} for iface in interfaces if iface.strip()]
+        self.post(f"ip/policy/{clean_pol}", {"permit": permit_payload})
+        return {"status": "updated", "policy": clean_pol, "interfaces": interfaces}
+
+    # --- WireGuard Config Import ---
+
+    def import_wireguard(
+        self,
+        conf_content: str,
+        name: str | None = None,
+        description: str = "",
+        up: bool = True,
+    ) -> dict[str, Any]:
+        """Import WireGuard/AmneziaWG configuration file and create interface."""
+        from .wg import parse_wireguard_conf
+
+        wg_cfg = parse_wireguard_conf(conf_content)
+
+        # Detect available Wireguard interface name if not provided
+        if not name:
+            ifaces = self.get_interfaces(active_only=False)
+            existing_wg_nums = set()
+            for iface in ifaces:
+                iname = iface.get("id") or iface.get("name") or ""
+                m = re.match(r"^Wireguard(\d+)$", iname, re.IGNORECASE)
+                if m:
+                    existing_wg_nums.add(int(m.group(1)))
+            next_idx = 0
+            while next_idx in existing_wg_nums:
+                next_idx += 1
+            iface_name = f"Wireguard{next_idx}"
+        else:
+            iface_name = name.strip()
+
+        # Step 1: create interface and configure base IP
+        commands = [f"interface {iface_name}"]
+        if description:
+            commands.append(f"description \"{description}\"")
+        commands.append("security-level public")
+        commands.append("ip global auto")
+
+        # Parse Address and CIDR mask
+        if wg_cfg.address:
+            addr_parts = wg_cfg.address.split("/")
+            ip_val = addr_parts[0].strip()
+            mask_val = "255.255.255.255"
+            if len(addr_parts) > 1:
+                cidr = int(addr_parts[1].strip())
+                mask_val = str(ipaddress.IPv4Network(f"0.0.0.0/{cidr}").netmask)
+            commands.append(f"ip address {ip_val} {mask_val}")
+
+        if wg_cfg.listen_port:
+            commands.append(f"wireguard listen-port {wg_cfg.listen_port}")
+
+        # Set private key
+        commands.append(f"wireguard private-key {wg_cfg.private_key}")
+
+        # AmneziaWG obfuscation parameters if present (KeeneticOS uses 'wireguard asc <jc> <jmin> <jmax> <s1> <s2> <h1> <h2> <h3> <h4> [<s3> <s4> <i1> <i2> <i3> <i4> <i5>]')
+        if wg_cfg.jc is not None:
+            asc_parts = [
+                str(wg_cfg.jc),
+                str(wg_cfg.jmin if wg_cfg.jmin is not None else 0),
+                str(wg_cfg.jmax if wg_cfg.jmax is not None else 0),
+                str(wg_cfg.s1 if wg_cfg.s1 is not None else 0),
+                str(wg_cfg.s2 if wg_cfg.s2 is not None else 0),
+                str(wg_cfg.h1 if wg_cfg.h1 is not None else 0),
+                str(wg_cfg.h2 if wg_cfg.h2 is not None else 0),
+                str(wg_cfg.h3 if wg_cfg.h3 is not None else 0),
+                str(wg_cfg.h4 if wg_cfg.h4 is not None else 0),
+            ]
+            if (
+                wg_cfg.s3 is not None
+                or wg_cfg.s4 is not None
+                or wg_cfg.i1 is not None
+                or wg_cfg.i2 is not None
+                or wg_cfg.i3 is not None
+                or wg_cfg.i4 is not None
+                or wg_cfg.i5 is not None
+            ):
+                asc_parts.extend([
+                    str(wg_cfg.s3 if wg_cfg.s3 is not None else 0),
+                    str(wg_cfg.s4 if wg_cfg.s4 is not None else 0),
+                    f'"{wg_cfg.i1 or ""}"',
+                    f'"{wg_cfg.i2 or ""}"',
+                    f'"{wg_cfg.i3 or ""}"',
+                    f'"{wg_cfg.i4 or ""}"',
+                    f'"{wg_cfg.i5 or ""}"',
+                ])
+            commands.append(f"wireguard asc {' '.join(asc_parts)}")
+
+        if wg_cfg.mtu:
+            commands.append(f"ip mtu {wg_cfg.mtu}")
+
+        # Interface-specific DNS name-servers
+        for d in wg_cfg.dns:
+            commands.append(f"ip name-server {d}")
+
+        # Configure Peers
+        for peer in wg_cfg.peers:
+            commands.append(f"wireguard peer {peer.public_key}")
+            if peer.endpoint:
+                commands.append(f"endpoint {peer.endpoint}")
+            if peer.preshared_key:
+                commands.append(f"preshared-key {peer.preshared_key}")
+            if peer.persistent_keepalive is not None:
+                commands.append(f"keepalive-interval {peer.persistent_keepalive}")
+            for aip in peer.allowed_ips:
+                a_parts = aip.split("/")
+                a_ip = a_parts[0].strip()
+                a_mask = "255.255.255.255"
+                if len(a_parts) > 1:
+                    a_cidr = int(a_parts[1].strip())
+                    if ":" in a_ip:
+                        # IPv6 prefix
+                        a_mask = str(a_cidr)
+                    else:
+                        a_mask = str(ipaddress.IPv4Network(f"0.0.0.0/{a_cidr}").netmask)
+                commands.append(f"allow-ips {a_ip} {a_mask}")
+            commands.append("connect")
+            commands.append("exit")
+
+        commands.append("ip tcp adjust-mss pmtu")
+        if up:
+            commands.append("up")
+        commands.append("exit")
+
+        for cmd in commands:
+            self.cmd(cmd)
+
+        return {
+            "status": "imported",
+            "interface": iface_name,
+            "address": wg_cfg.address,
+            "peers_count": len(wg_cfg.peers),
+            "up": up,
+        }
+
+    # --- Network Diagnostics & Ping-Check ---
+
+    def ping_host(self, host: str, count: int = 3) -> dict[str, Any]:
+        """Perform ICMP ping from the router."""
+        clean_host = host.strip()
+        cmd_str = f"tools ping {clean_host} count {count}"
+        res = self.cmd(cmd_str)
+        msgs = res.get("message", []) if isinstance(res, dict) else []
+        output_text = "\n".join(msgs)
+
+        success = "bytes from" in output_text or "time=" in output_text
+        return {
+            "host": clean_host,
+            "success": success,
+            "output": output_text,
+            "raw": msgs,
+        }
+
+    def traceroute_host(self, host: str) -> dict[str, Any]:
+        """Run traceroute from router."""
+        clean_host = host.strip()
+        res = self.cmd(f"tools traceroute {clean_host}")
+        msgs = res.get("message", []) if isinstance(res, dict) else []
+        return {
+            "host": clean_host,
+            "output": "\n".join(msgs),
+            "raw": msgs,
+        }
+
+    def get_pingcheck(self) -> dict[str, Any]:
+        """Get ping-check profiles and operational status."""
+        profiles = self.get("ping-check/profile") or {}
+        show_pc = self.get("show/ping-check") or {}
+        return {
+            "profiles": profiles if isinstance(profiles, dict) else {},
+            "status": show_pc.get("pingcheck", []) if isinstance(show_pc, dict) else [],
+        }
+
+    def set_pingcheck(
+        self,
+        interface: str,
+        profile_name: str = "default",
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        """Configure ping-check on an interface."""
+        clean_iface = interface.strip()
+        if host:
+            # If a host is given, ensure profile exists or configure interface profile
+            prof = profile_name.strip()
+            self.post(f"ping-check/profile/{prof}", {
+                "host": [host.strip()],
+                "mode": "connect",
+                "update-interval": {"seconds": 5},
+                "max-fails": {"count": 3},
+            })
+            self.cmd(f"interface {clean_iface} ping-check profile {prof}")
+        else:
+            self.cmd(f"interface {clean_iface} ping-check profile {profile_name.strip()}")
+
+        return {"interface": clean_iface, "profile": profile_name, "status": "configured"}
+
+    def disable_pingcheck(self, interface: str) -> dict[str, Any]:
+        """Disable ping-check on an interface."""
+        clean_iface = interface.strip()
+        self.cmd(f"interface {clean_iface} no ping-check")
+        return {"interface": clean_iface, "status": "disabled"}
+
     def close(self) -> None:
         self._client.close()
 
@@ -1588,6 +2229,7 @@ class KeeneticClient:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
 
 
 def parse_keenetic_version(ver_str: str) -> tuple[int, int]:

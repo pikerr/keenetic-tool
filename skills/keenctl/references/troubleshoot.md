@@ -1,112 +1,80 @@
-# Network Troubleshooting Runbook
+# Deep-Dive Diagnostics & Practical Recipes
 
-Structured fault isolation from outer symptoms inward.
-
-## Contents
-1. [Scenario A: Internet Down](#scenario-a-the-internet-is-down)
-2. [Scenario B: Single Device Disconnected](#scenario-b-one-specific-device-has-no-internet)
-3. [Scenario C: Unstable Wi-Fi](#scenario-c-wi-fi-is-unstable-or-dropping)
+Use this reference **only** when standard synthetic diagnosis (`keen doctor --json`) is inconclusive or when specific physical/tunnel subsystems need hands-on verification.
 
 ---
 
-## Scenario A: The Internet is Down
+## 1. WireGuard / AmneziaWG Tunnel Verification
 
-Follow in order without skipping ahead:
+When internet is down for devices under a VPN policy, or traffic across a tunnel stalls:
 
-### Step 1. Check Internet Status & Health Flags
+### Step 1. Check Tunnel Status & Handshakes
 ```bash
-keen get show/internet/status
+keen wg
+# or machine-readable JSON:
+keen wg --json
 ```
-Indicators:
-- `internet: false`, `gateway: false`: WAN link down. Proceed to Step 2.
-- `gateway: true`, `dns: false`: WAN link active, DNS broken. Proceed to Step 4.
-- `captive: false`: Captive portal interception on WAN uplink.
-- `internet: true`: Global WAN operational. Symptom is client-specific; see Scenario B.
 
-### Step 2. Check WAN Interface Physical & Link State
-```bash
-keen info | jq .gateway
-keen get show/interface/<gateway-interface>
-```
-- `link: "down"`: Physical cable disconnected, optical failure, or no carrier.
-- `link: "up"`, `state: "down"`: Administratively down (`keen cmd "interface <name> up"`).
-- `connected: false` on PPPoE/WireGuard: Tunnel authentication or handshake failed.
+**Evaluation Checklist:**
+- **Handshake age:**
+  - `<= 2m 30s`: Tunnel is alive and renegotiating normally.
+  - `> 3m` or `never`: Remote endpoint is unresponsive, keys mismatch, or ISP/DPI is dropping handshake packets.
+- **Traffic RX / TX:**
+  - `TX > 0` and `RX == 0` (or minimal): Packets leave router, but server does not answer (blocked port, endpoint down, or routing loop).
+  - `TX == 0`: Local traffic is not reaching tunnel interface (check routing policy / interface priorities).
 
-### Step 3. Check Default Route
+### Step 2. Restart or Reconnect Tunnel Interface
+If handshake stalled or peer state is wedged in memory:
 ```bash
-keen cmd "show ip route" | grep -E "0\.0\.0\.0|default"
-```
-If the default route points to a stalled VPN interface, global traffic stalls even if ISP uplink is active.
+# Bounce interface
+keen cmd "interface Wireguard0 down"
+keen cmd "interface Wireguard0 up"
 
-### Step 4. Check DNS Proxy Health
-```bash
-keen get show/dns-proxy
+# Verify link state
+keen interfaces -t wireguard
 ```
-Inspect upstream servers and response latencies. If VPN upstream DNS is unresponsive, test public fallbacks (`1.1.1.1`, `9.9.9.9`).
+
+### Step 3. Ping Remote Endpoint & Ping-Check
+```bash
+# Test ICMP directly from router
+keen ping <server-ip> -c 3
+
+# Check automated watchdog profile
+keen pingcheck list
+```
 
 ---
 
-## Scenario B: One Specific Device Has No Internet
+## 2. Wi-Fi Physical Layer & Signal Quality
 
-### Step 1. Locate Device in Hotspot State
+`keen doctor` detects client flapping (reconnects/deauths), but does not analyze radio frequency (RF) metrics. When a wireless client experiences high latency, packet loss, or poor speed:
+
+### Step 1. Inspect Associated Wi-Fi Stations
 ```bash
-keen hosts | jq '.[] | select(.ip == "192.168.1.X" or .mac == "aa:bb:cc:dd:ee:ff")'
+keen wifi
 ```
 
-### Step 2. Inspect Host Record
-```bash
-keen get show/ip/hotspot | jq '.host[] | select(.mac == "aa:bb:cc:dd:ee:ff")'
-```
-Evaluate fields in sequence:
-1. `access`: If `"deny"`, unblock via `keen cmd "no ip hotspot host aa:bb:cc:dd:ee:ff access"`.
-2. `policy`: Check assigned policy. If the policy's primary uplink is down, device loses connectivity.
-3. `rxbytes` / `txbytes`: Check whether traffic counters are incrementing or frozen.
-4. `schedule`: Verify if parental control schedule blocks access during current time window.
+### Step 2. Evaluate Wireless Health Thresholds
+Inspect the output against these physical metrics:
+- **`rssi` (Signal Strength):**
+  - `>= -65 dBm`: Excellent signal.
+  - `-66 to -75 dBm`: Acceptable for IoT and general browsing.
+  - `< -75 dBm` (e.g. `-80 dBm`): **Critical.** Insufficient coverage. Client will drop packets, drop to low MCS rates, or flap.
+- **`txss` / `rxss` (MCS Stream Rates):**
+  - Rapid fluctuations or drop to single Mbps indicate heavy RF interference or obstructions.
+- **`txerror` / Retries:**
+  - Steadily growing error counter confirms co-channel interference or hidden node collision.
 
 ---
 
-## Scenario C: Wi-Fi is Unstable or Dropping
+## 3. Practical Playbooks (Living Recipes)
 
-```bash
-keen get show/associations
-```
-Check client wireless metrics:
-- `rssi`: Signal strength in dBm (values worse than `-75 dBm` indicate insufficient coverage).
-- `txss` / `rxss`: MCS stream rates (rapid fluctuations indicate heavy RF interference or distance).
-- `txerror`: High packet retry/error counters confirm channel congestion.
+*This section collects field-tested remediation recipes. Add new scenarios as infrastructure evolves.*
 
----
-
-## Scenario D: System Log & Event Diagnostics
-
-Use `keen log` directly to inspect kernel and daemon activity without manually parsing raw RCI structures.
-
-### Step 1. Filter System Errors & Critical Events
-```bash
-# Check errors across the entire buffer
-keen log -l error
-
-# Check warnings and errors (last 30)
-keen log -l warning -n 30
-```
-
-### Step 2. Inspect Specific Subsystems / Services
-```bash
-# DHCP issues (lease rejections, IP pool exhaustion)
-keen log -s ndhcps -n 25
-
-# Core NDM process & interface state transitions
-keen log -s ndm -n 25
-
-# Wi-Fi client association, authentication & roaming (FT roam)
-keen log -s ndm -g "WifiMonitor" -n 20
-
-# DNS proxy lookups & upstream query failures
-keen log -s ndnproxy -l warning
-```
-
-### Step 3. Target Specific Router
-If inspecting a specific router, pass `-H`:
-```bash
-keen -H 192.168.1.1 log -l error
-```
+### Recipe: IoT / Smart Home Cloud Disconnects (Port Blocks under VPN)
+**Symptom:** IoT devices (Tuya, Aqara, Ajax, cameras) show offline in mobile apps while home internet works.
+- **Diagnostic check:** `keen doctor --json` shows `unreplied traffic` to MQTT/HTTPS ports on devices with `[Policy1]`.
+- **Fix:** Move device from VPN policy to direct ISP policy (`Main`):
+  ```bash
+  keen client set-policy <device-ip-or-mac> Main
+  ```

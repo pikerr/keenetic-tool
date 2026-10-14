@@ -319,5 +319,49 @@ def test_output_with_projection_and_redaction(capsys):
     assert result["hosts"] == [{"ip": "192.168.1.10"}, {"ip": "192.168.1.20"}]
 
 
+def test_router_profile_cli_args():
+    # Test @alias normalization
+    argv1 = ["@110", "doctor", "--json"]
+    norm1 = _normalize_argv(argv1)
+    args1 = build_parser().parse_args(norm1)
+    assert args1.router == "110"
+    assert args1.command == "doctor"
+    assert args1.json is True
+
+    # Test -R flag
+    argv2 = ["-R", "site-110", "info"]
+    norm2 = _normalize_argv(argv2)
+    args2 = build_parser().parse_args(norm2)
+    assert args2.router == "site-110"
+    assert args2.command == "info"
+
+    # Test router list subparser
+    argv3 = ["router", "list", "--json"]
+    norm3 = _normalize_argv(argv3)
+    args3 = build_parser().parse_args(norm3)
+    assert args3.command == "router"
+    assert args3.router_action == "list"
+    assert args3.json is True
+
+    # Test router use subparser
+    argv4 = ["router", "use", "site-110"]
+    norm4 = _normalize_argv(argv4)
+    args4 = build_parser().parse_args(norm4)
+    assert args4.command == "router"
+    assert args4.router_action == "use"
+    assert args4.target == "site-110"
+
+    # Test router add subparser
+    argv5 = ["router", "add", "home", "--host", "192.168.1.1", "-u", "admin", "--aliases", "local,lan"]
+    norm5 = _normalize_argv(argv5)
+    args5 = build_parser().parse_args(norm5)
+    assert args5.command == "router"
+    assert args5.router_action == "add"
+    assert args5.name == "home"
+    assert args5.host == "192.168.1.1"
+    assert args5.aliases == "local,lan"
+
+
+
 
 
