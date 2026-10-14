@@ -9,11 +9,11 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28.1",
-    "agentic-ctl-base",
+    "agent-cli-base",
 ]
 
 [tool.uv.sources]
-agentic-ctl-base = { path = "../agentic-ctl-base", editable = true }
+agent-cli-base = { path = "../agent-cli-base", editable = true }
 
 [project.scripts]
 keenctl = "keenctl:main"

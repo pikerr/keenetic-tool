@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agentic_ctl_base import (
+from agent_cli_base import (
     Credentials,
     ExitCode,
     check_skill_hint,
