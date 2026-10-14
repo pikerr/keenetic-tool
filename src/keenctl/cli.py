@@ -7,7 +7,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from agentic_ctl_base import (
+    Credentials,
+    ExitCode,
+    check_skill_hint,
+    install_skill,
+    project_fields,
+    redact_data,
+)
+
 from .client import KeeneticClient, KeeneticError, group_unreplied_conntrack
+
+_CURRENT_FIELDS: str | None = None
 
 
 def _parse_env_file(path: Path) -> None:
@@ -41,9 +52,15 @@ def _load_env_file() -> None:
     _parse_env_file(global_env)
 
 
-def _output(data: Any, raw_json: bool = False) -> None:
-    """Output data, adapting to TTY vs pipe/agent."""
+def _output(data: Any, raw_json: bool = False, fields: str | None = None) -> None:
+    """Output data, adapting to TTY vs pipe/agent, with field projection and secret redaction."""
     is_tty = sys.stdout.isatty() and not raw_json
+
+    effective_fields = fields if fields is not None else _CURRENT_FIELDS
+    if effective_fields and data is not None:
+        data = project_fields(data, effective_fields)
+
+    data = redact_data(data)
 
     if isinstance(data, (dict, list)):
         indent = 2 if is_tty else None
@@ -505,6 +522,376 @@ def _format_services_table(services: list[dict[str, Any]], is_tty: bool = True) 
             print(line)
 
 
+def _mask_to_cidr(mask: str | None) -> str:
+    if not mask:
+        return ""
+    try:
+        import ipaddress
+        return str(ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen)
+    except Exception:
+        return mask
+
+
+def _format_interfaces_table(interfaces: list[dict[str, Any]], is_tty: bool = True) -> None:
+    if not interfaces:
+        print("No network interfaces found.")
+        return
+
+    bold = "\033[1m" if is_tty else ""
+    dim = "\033[2m" if is_tty else ""
+    green = "\033[32m" if is_tty else ""
+    red = "\033[31m" if is_tty else ""
+    reset = "\033[0m" if is_tty else ""
+
+    active_count = sum(1 for iface in interfaces if iface.get("state") == "up" or iface.get("link") == "up")
+    title = f"Network Interfaces ({len(interfaces)} total, {active_count} active):"
+    print(f"{bold}{title}{reset}\n")
+
+    hdr_fmt = "{:<28}  {:<15}  {:<7}  {:<7}  {:<20}  {}"
+    row_fmt = "{:<28}  {:<15}  {:<7}  {:<7}  {:<20}  {}"
+
+    header = hdr_fmt.format("NAME", "TYPE", "STATE", "LINK", "IP / MASK", "DESCRIPTION")
+    print(f"{bold}{header}{reset}")
+    print(f"{dim}{'-' * 95}{reset}")
+
+    for iface in interfaces:
+        name = iface.get("name", "")
+        itype = iface.get("type", "")
+        state = iface.get("state", "down")
+        link = iface.get("link", "down")
+        ip = iface.get("ip")
+        mask = iface.get("mask")
+        desc = iface.get("description", "")
+
+        if ip and mask:
+            cidr = _mask_to_cidr(mask)
+            ip_str = f"{ip}/{cidr}" if cidr else ip
+        elif ip:
+            ip_str = ip
+        else:
+            ip_str = "-"
+
+        if is_tty:
+            if state != "up" and link != "up":
+                line = row_fmt.format(name, itype, state, link, ip_str, desc)
+                print(f"{dim}{line}{reset}")
+                continue
+
+            state_color = green if state == "up" else red
+            link_color = green if link == "up" else red
+            name_col = f"{name:<28}"
+            type_col = f"{itype:<15}"
+            state_col = f"{state_color}{state:<7}{reset}"
+            link_col = f"{link_color}{link:<7}{reset}"
+            ip_col = f"{ip_str:<20}"
+            print(f"{name_col}  {type_col}  {state_col}  {link_col}  {ip_col}  {desc}")
+        else:
+            print(row_fmt.format(name, itype, state, link, ip_str, desc))
+
+
+def _format_bytes(num_bytes: int | float | None) -> str:
+    if num_bytes is None:
+        return "-"
+    n = float(num_bytes)
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if n < 1024.0 or unit == "TB":
+            if unit in ("B", "KB"):
+                return f"{int(n)} {unit}"
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+def _format_handshake(seconds: int | None) -> str:
+    if seconds is None or seconds < 0:
+        return "never"
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    rem_sec = seconds % 60
+    if minutes < 60:
+        return f"{minutes}m {rem_sec:02d}s" if rem_sec else f"{minutes}m"
+    hours = minutes // 60
+    rem_min = minutes % 60
+    return f"{hours}h {rem_min:02d}m"
+
+
+def _pad(text: str, width: int, align: str = "<") -> str:
+    """Pad string to visible character width, ignoring ANSI color codes."""
+    import re
+    visible_len = len(re.sub(r"\033\[[0-9;]*m", "", text))
+    pad_len = max(0, width - visible_len)
+    if align == ">":
+        return (" " * pad_len) + text
+    return text + (" " * pad_len)
+
+
+def _format_mb_pair(rx_bytes: int | float | None, tx_bytes: int | float | None) -> str:
+    if rx_bytes is None and tx_bytes is None:
+        return "-"
+    rx = (rx_bytes or 0) / (1024 * 1024)
+    tx = (tx_bytes or 0) / (1024 * 1024)
+    return f"{rx:.1f} / {tx:.1f}"
+
+
+def _format_wireguard_table(wg_interfaces: list[dict[str, Any]], is_tty: bool = True) -> None:
+    if not wg_interfaces:
+        print("No WireGuard / AmneziaWG interfaces found.")
+        return
+
+    bold = "\033[1m" if is_tty else ""
+    dim = "\033[2m" if is_tty else ""
+    green = "\033[32m" if is_tty else ""
+    red = "\033[31m" if is_tty else ""
+    cyan = "\033[36m" if is_tty else ""
+    reset = "\033[0m" if is_tty else ""
+
+    active_count = sum(1 for iface in wg_interfaces if iface.get("state") == "up" or iface.get("link") == "up")
+    title = f"WireGuard Interfaces ({len(wg_interfaces)} configured, {active_count} active):"
+    print(f"{bold}{title}{reset}\n")
+
+    cols = [
+        ("IFACE", 11, "<"),
+        ("NAME / DESC", 18, "<"),
+        ("TYPE", 5, "<"),
+        ("STATUS", 8, "<"),
+        ("IP", 14, "<"),
+        ("ENDPOINT", 21, "<"),
+        ("HANDSHAKE", 10, ">"),
+        ("RX/TX МБ", 16, ">"),
+    ]
+
+    header = "  ".join(_pad(c[0], c[1], c[2]) for c in cols)
+    print(f"{bold}{header}{reset}")
+    print(f"{dim}{'-' * len(header)}{reset}")
+
+    for iface in wg_interfaces:
+        name = iface.get("name", "")
+        desc = iface.get("description", "") or "-"
+        state = iface.get("state", "down")
+        link = iface.get("link", "down")
+
+        is_awg = iface.get("is_amnezia", False)
+        type_str = "AWG2" if is_awg else "WG"
+        type_colored = f"{cyan}{type_str}{reset}" if is_tty and is_awg else type_str
+
+        ip = iface.get("ip")
+        ip_str = ip if ip else "-"
+
+        peers = iface.get("peers", [])
+
+        if not peers:
+            status_str = "down" if (state != "up" or link != "up") else "offline"
+            status_colored = f"{red}{status_str}{reset}" if is_tty else status_str
+            row = [
+                name,
+                desc,
+                type_colored,
+                status_colored,
+                ip_str,
+                "-",
+                "-",
+                "-",
+            ]
+            print("  ".join(_pad(row[i], cols[i][1], cols[i][2]) for i in range(len(cols))))
+            continue
+
+        p0 = peers[0]
+        ep0 = p0.get("endpoint", "-")
+        online0 = p0.get("online", False)
+
+        if state != "up" or link != "up":
+            status_str = "down"
+            status_colored = f"{dim}{status_str}{reset}" if is_tty else status_str
+        elif online0:
+            status_str = "online"
+            status_colored = f"{green}{status_str}{reset}" if is_tty else status_str
+        else:
+            status_str = "offline"
+            status_colored = f"{red}{status_str}{reset}" if is_tty else status_str
+
+        hs_str = _format_handshake(p0.get("last_handshake"))
+        rxtx = _format_mb_pair(p0.get("rx_bytes"), p0.get("tx_bytes"))
+
+        row0 = [
+            name,
+            desc,
+            type_colored,
+            status_colored,
+            ip_str,
+            ep0,
+            hs_str,
+            rxtx,
+        ]
+        print("  ".join(_pad(row0[i], cols[i][1], cols[i][2]) for i in range(len(cols))))
+
+        for p in peers[1:]:
+            ep = p.get("endpoint", "-")
+            on = p.get("online", False)
+            p_status_str = "online" if on else "offline"
+            p_status_colored = f"{green}{p_status_str}{reset}" if (is_tty and on) else (f"{red}{p_status_str}{reset}" if is_tty else p_status_str)
+            p_hs = _format_handshake(p.get("last_handshake"))
+            p_rxtx = _format_mb_pair(p.get("rx_bytes"), p.get("tx_bytes"))
+            p_desc = f"└─ peer: {p.get('description')}" if p.get("description") else "└─ peer"
+            p_row = [
+                "",
+                p_desc,
+                "",
+                p_status_colored,
+                "",
+                ep,
+                p_hs,
+                p_rxtx,
+            ]
+            print("  ".join(_pad(p_row[i], cols[i][1], cols[i][2]) for i in range(len(cols))))
+
+    print()
+
+
+
+def _format_policies_table(
+    policies: list[dict[str, Any]],
+    show_clients: bool = False,
+    is_tty: bool = True,
+) -> None:
+    if not policies:
+        print("No routing policies found.")
+        return
+
+    bold = "\033[1m" if is_tty else ""
+    dim = "\033[2m" if is_tty else ""
+    cyan = "\033[36m" if is_tty else ""
+    green = "\033[32m" if is_tty else ""
+    red = "\033[31m" if is_tty else ""
+    reset = "\033[0m" if is_tty else ""
+
+    print(f"{bold}Routing Policies ({len(policies)} configured):{reset}\n")
+
+    hdr_fmt = "{:<10}  {:<26}  {:<16}  {:<6}  {}"
+    row_fmt = "{:<10}  {:<26}  {:<16}  {:<6}  {}"
+
+    for pol in policies:
+        pid = pol.get("id", "")
+        desc = pol.get("description", "")
+        desc_str = f" - {desc}" if desc else ""
+        active_gw = pol.get("active_gateway") or "none"
+        clients = pol.get("clients", [])
+        c_count = pol.get("clients_count", len(clients))
+
+        title = f"[{pid}]{desc_str} (Active GW: {active_gw}, Clients: {c_count}):"
+        print(f"{bold}{title}{reset}")
+
+        details = pol.get("interface_details", [])
+        if details:
+            header = hdr_fmt.format("PRIORITY", "INTERFACE", "TYPE", "LINK", "DESCRIPTION")
+            print(f"{bold}{header}{reset}")
+            print(f"{dim}{'-' * 85}{reset}")
+
+            pri_idx = 1
+            for item in details:
+                iname = item.get("name", "")
+                itype = item.get("type", "") or "-"
+                role = item.get("role", "")
+                is_active = item.get("active", False)
+                link = item.get("link", "down")
+                desc_i = item.get("description", "")
+
+                if role == "denied":
+                    pri_label = "-"
+                    desc_label = desc_i
+                else:
+                    if is_active:
+                        pri_label = f"{pri_idx}*"
+                        desc_label = f"{desc_i} (Active Gateway)" if desc_i else "(Active Gateway)"
+                    else:
+                        pri_label = str(pri_idx)
+                        desc_label = desc_i
+                    pri_idx += 1
+
+                if is_tty:
+                    link_color = green if link == "up" else red
+                    link_col = f"{link_color}{link:<6}{reset}"
+
+                    if role == "denied":
+                        pri_col = f"{dim}{pri_label:<10}{reset}"
+                        iface_col = f"{dim}{iname:<26}{reset}"
+                        type_col = f"{dim}{itype:<16}{reset}"
+                        desc_col = f"{dim}{desc_label}{reset}"
+                    elif is_active:
+                        pri_col = f"{green}{bold}{pri_label:<10}{reset}"
+                        iface_col = f"{bold}{iname:<26}{reset}"
+                        type_col = f"{itype:<16}"
+                        desc_col = f"{green}{desc_label}{reset}"
+                    else:
+                        pri_col = f"{pri_label:<10}"
+                        iface_col = f"{iname:<26}"
+                        type_col = f"{itype:<16}"
+                        desc_col = desc_label
+
+                    print(f"{pri_col}  {iface_col}  {type_col}  {link_col}  {desc_col}")
+                else:
+                    print(row_fmt.format(pri_label, iname, itype, link, desc_label))
+        else:
+            ifaces = pol.get("interfaces", [])
+            if ifaces:
+                header = hdr_fmt.format("PRIORITY", "INTERFACE", "TYPE", "LINK", "DESCRIPTION")
+                print(f"{bold}{header}{reset}")
+                print(f"{dim}{'-' * 85}{reset}")
+                for idx, iface in enumerate(ifaces, 1):
+                    pri_label = f"{idx}*" if iface == active_gw else str(idx)
+                    print(row_fmt.format(pri_label, iface, "-", "up", ""))
+            else:
+                print(f"  {dim}(No specific interfaces configured){reset}")
+
+        if c_count > 0:
+            if show_clients or c_count <= 5:
+                print(f"\n  {dim}Assigned Clients ({c_count}):{reset}")
+                for c in clients:
+                    ip_str = c.get("ip") or "-"
+                    name_str = c.get("name") or "Unknown"
+                    mac_str = c.get("mac") or "-"
+                    print(f"    - {ip_str:<15} {mac_str:<17} {name_str}")
+            else:
+                print(f"\n  {dim}Assigned Clients ({c_count}):{reset}")
+                for c in clients[:3]:
+                    ip_str = c.get("ip") or "-"
+                    name_str = c.get("name") or "Unknown"
+                    mac_str = c.get("mac") or "-"
+                    print(f"    - {ip_str:<15} {mac_str:<17} {name_str}")
+                remaining = c_count - 3
+                print(f"    {dim}... and {remaining} more clients (use --clients / -c to display all){reset}")
+        else:
+            print(f"\n  {dim}Assigned Clients:{reset} none (default unassigned clients)")
+        print()
+
+
+def _format_pingcheck_table(pc_data: dict[str, Any], is_tty: bool = True) -> None:
+    bold = "\033[1m" if is_tty else ""
+    dim = "\033[2m" if is_tty else ""
+    green = "\033[32m" if is_tty else ""
+    reset = "\033[0m" if is_tty else ""
+
+    profiles = pc_data.get("profiles", {})
+    status = pc_data.get("status", [])
+
+    print(f"{bold}=== Ping-Check Operational Profiles & Status ==={reset}\n")
+
+    if not profiles and not status:
+        print("No active ping-check profiles configured.")
+        return
+
+    for prof_name, pdata in profiles.items():
+        hosts = pdata.get("host", [])
+        hosts_str = ", ".join(hosts) if hosts else "-"
+        mode = pdata.get("mode", "icmp")
+        interval = pdata.get("update-interval", {}).get("seconds", "-")
+        max_fails = pdata.get("max-fails", {}).get("count", "-")
+        print(f"Profile {bold}{prof_name}{reset} (mode: {mode}):")
+        print(f"  Targets:       {hosts_str}")
+        print(f"  Interval:      {interval}s (max fails: {max_fails})")
+        print()
+
+
 def _format_error(err: KeeneticError, raw_json: bool = False) -> None:
 
     """Format and print KeeneticError nicely for TTY or machine consumers."""
@@ -555,7 +942,7 @@ def _normalize_argv(argv: list[str]) -> list[str]:
         if arg in ("--json", "--password-stdin", "--ssl", "--https"):
             global_args.append(arg)
             i += 1
-        elif arg in ("-H", "--host", "-u", "--user", "--timeout") and i + 1 < len(pass_norm):
+        elif arg in ("-H", "--host", "-u", "--user", "--timeout", "--fields") and i + 1 < len(pass_norm):
             global_args.extend([arg, pass_norm[i + 1]])
             i += 2
         elif arg in ("-p", "--ask-pass", "--password"):
@@ -616,6 +1003,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force compact machine-parsable JSON output",
     )
     parser.add_argument(
+        "--fields",
+        default=None,
+        help="Project specific fields using dot-notation (e.g. host.ip,status)",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=10.0,
@@ -661,6 +1053,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ifaces_p = subparsers.add_parser("interfaces", help="List network interfaces and their status")
     ifaces_p.add_argument("--active", "-a", action="store_true", help="Filter active / up interfaces only")
+    ifaces_p.add_argument(
+        "--type", "-t",
+        help="Filter by interface type (e.g. wireguard, bridge, vlan, ethernet)",
+    )
 
     subparsers.add_parser("routes", help="Show active routing table")
 
@@ -777,14 +1173,168 @@ def build_parser() -> argparse.ArgumentParser:
     comp_commit_p = comp_sub.add_parser("commit", help="Commit component changes (rebuilds firmware and reboots)")
     comp_commit_p.add_argument("-y", "--yes", action="store_true", help="Bypass reboot confirmation prompt")
 
+    # client (DHCP host management)
+    client_p = subparsers.add_parser("client", help="Manage DHCP clients, static reservations, and policy assignments")
+    client_sub = client_p.add_subparsers(dest="client_action", required=False)
+
+    client_list_p = client_sub.add_parser("list", help="List registered and connected clients")
+    client_list_p.add_argument("--active", "-a", action="store_true", help="Filter active devices only")
+
+    client_reg_p = client_sub.add_parser("register", help="Register a host with static IP and policy")
+    client_reg_p.add_argument("mac", help="Device MAC address")
+    client_reg_p.add_argument("--name", "-n", help="Friendly device name")
+    client_reg_p.add_argument("--ip", help="Static DHCP IP reservation")
+    client_reg_p.add_argument("--policy", "-p", help="Routing policy name to assign (e.g. Policy1)")
+
+    client_unreg_p = client_sub.add_parser("unregister", help="Unregister a host and clear static DHCP reservation")
+    client_unreg_p.add_argument("mac", help="Device MAC address")
+
+    client_pol_p = client_sub.add_parser("set-policy", help="Assign or unassign a device to a routing policy")
+    client_pol_p.add_argument("target", help="Device MAC or IP address")
+    client_pol_p.add_argument("policy", help="Policy name (or 'Main' / 'none' to reset)")
+
+    # policy (routing policies)
+    policy_p = subparsers.add_parser("policy", help="Manage multi-WAN routing policies and interface priorities")
+    policy_sub = policy_p.add_subparsers(dest="policy_action", required=False)
+
+    policy_list_p = policy_sub.add_parser("list", help="List routing policies, interface priority order, and assigned clients")
+    policy_list_p.add_argument("--clients", "-c", action="store_true", help="Display full list of assigned clients")
+
+    policy_create_p = policy_sub.add_parser("create", help="Create a new routing policy")
+    policy_create_p.add_argument("name", help="Policy identifier (e.g. Policy1, VPN-Policy)")
+    policy_create_p.add_argument("--description", "-d", default="", help="Human-readable policy description")
+
+    policy_del_p = policy_sub.add_parser("delete", help="Delete a routing policy")
+    policy_del_p.add_argument("name", help="Policy identifier to delete")
+
+    policy_enable_p = policy_sub.add_parser(
+        "enable",
+        aliases=["permit"],
+        help="Enable/check interface in a routing policy (permit global)",
+    )
+    policy_enable_p.add_argument("policy", help="Policy identifier")
+    policy_enable_p.add_argument("interface", help="Interface name (e.g. Wireguard0, FastEthernet0/Vlan2)")
+
+    policy_disable_p = policy_sub.add_parser(
+        "disable",
+        aliases=["deny"],
+        help="Disable/uncheck interface in a routing policy (no permit global)",
+    )
+    policy_disable_p.add_argument("policy", help="Policy identifier")
+    policy_disable_p.add_argument("interface", help="Interface name to disable")
+
+    policy_set_ifaces_p = policy_sub.add_parser("set-interfaces", help="Set ordered list of interfaces for policy (primary -> backup)")
+    policy_set_ifaces_p.add_argument("policy", help="Policy identifier")
+    policy_set_ifaces_p.add_argument("interfaces", nargs="+", help="Ordered interface names from highest to lowest priority")
+
+    # interface (WireGuard & network operations)
+    iface_cmd_p = subparsers.add_parser("interface", help="Manage router network interfaces")
+    iface_sub = iface_cmd_p.add_subparsers(dest="interface_action", required=False)
+
+    wg_p = iface_sub.add_parser("wg", help="WireGuard / AmneziaWG interface operations")
+    wg_sub = wg_p.add_subparsers(dest="wg_action", required=False)
+
+    wg_sub.add_parser("list", help="List WireGuard / AmneziaWG interfaces, peers, and status")
+    wg_import_p = wg_sub.add_parser("import", help="Import standard WireGuard / AmneziaWG .conf file")
+    wg_import_p.add_argument("config_file", help="Path to .conf file (or '-' for stdin)")
+    wg_import_p.add_argument("--name", help="Interface name (e.g. Wireguard0, defaults to next free)")
+    wg_import_p.add_argument("--description", "-d", default="", help="Interface description")
+    wg_import_p.add_argument("--down", action="store_true", help="Do not bring interface up immediately")
+
+    # top-level wg shortcut
+    wg_top_p = subparsers.add_parser(
+        "wg",
+        help="Inspect and list WireGuard / AmneziaWG interfaces, peers, and status (shortcut for 'interface wg')",
+    )
+    wg_top_sub = wg_top_p.add_subparsers(dest="wg_action", required=False)
+    wg_top_sub.add_parser("list", help="List WireGuard / AmneziaWG interfaces, peers, and status")
+    wg_top_import_p = wg_top_sub.add_parser("import", help="Import standard WireGuard / AmneziaWG .conf file")
+    wg_top_import_p.add_argument("config_file", help="Path to .conf file (or '-' for stdin)")
+    wg_top_import_p.add_argument("--name", help="Interface name (e.g. Wireguard0, defaults to next free)")
+    wg_top_import_p.add_argument("--description", "-d", default="", help="Interface description")
+    wg_top_import_p.add_argument("--down", action="store_true", help="Do not bring interface up immediately")
+
+    # ping & traceroute diagnostics
+    ping_p = subparsers.add_parser("ping", help="Ping a remote host from the router")
+    ping_p.add_argument("target", help="Destination IP or hostname")
+    ping_p.add_argument("-c", "--count", type=int, default=3, help="Number of echo requests to send (default: 3)")
+
+    trace_p = subparsers.add_parser("traceroute", help="Traceroute to a remote host from the router")
+    trace_p.add_argument("target", help="Destination IP or hostname")
+
+    # pingcheck
+    pc_p = subparsers.add_parser("pingcheck", help="Inspect and configure link availability Ping-Check")
+    pc_sub = pc_p.add_subparsers(dest="pingcheck_action", required=False)
+
+    pc_sub.add_parser("list", help="List ping-check profiles and status")
+
+    pc_set_p = pc_sub.add_parser("set", help="Configure ping-check on an interface")
+    pc_set_p.add_argument("interface", help="Interface name (e.g. Wireguard0, FastEthernet0/Vlan2)")
+    pc_set_p.add_argument("--target", "-t", help="Target IP or hostname to probe")
+    pc_set_p.add_argument("--profile", "-p", default="default", help="Profile name (default: 'default')")
+
+    pc_dis_p = pc_sub.add_parser("disable", help="Disable ping-check on an interface")
+    pc_dis_p.add_argument("interface", help="Interface name")
+
+    # skill (manage agent skill)
+    skill_p = subparsers.add_parser("skill", help="Inspect and install agent skill for keenctl")
+    skill_sub = skill_p.add_subparsers(dest="skill_action", required=False)
+
+    skill_show_p = skill_sub.add_parser("show", help="Display SKILL.md content")
+
+    skill_inst_p = skill_sub.add_parser("install", help="Install SKILL.md into agent environments")
+    skill_inst_p.add_argument("--dir", type=Path, default=None, help="Custom installation target directory")
+    skill_inst_p.add_argument(
+        "--target",
+        choices=["gemini", "claude", "agents", "all"],
+        default="all",
+        help="Target agent environments",
+    )
+
     return parser
 
 
 def main() -> None:
+    global _CURRENT_FIELDS
     _load_env_file()
     parser = build_parser()
     normalized_argv = _normalize_argv(sys.argv[1:])
     args = parser.parse_args(normalized_argv)
+    _CURRENT_FIELDS = getattr(args, "fields", None)
+
+    # Passive skill hint for AI coding agents
+    if args.command != "skill":
+        hint = check_skill_hint(app_name="keenctl", app_command="keenctl", app_version="0.1.0")
+        if hint and not getattr(args, "quiet", False):
+            print(hint, file=sys.stderr)
+
+    # Handle built-in skill subcommand without connecting to router
+    if args.command == "skill":
+        skill_path = Path(__file__).resolve().parents[2] / "skills" / "keenctl" / "SKILL.md"
+        if not skill_path.is_file():
+            skill_path = Path.cwd() / "skills" / "keenctl" / "SKILL.md"
+        content = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else "# keenctl\n"
+        action = getattr(args, "skill_action", None) or "show"
+        if action == "show":
+            if args.json:
+                _output({"name": "keenctl", "content": content}, raw_json=True)
+            else:
+                print(content.rstrip())
+        elif action == "install":
+            targets = None if getattr(args, "target", "all") == "all" else [getattr(args, "target", "all")]
+            written = install_skill(
+                app_name="keenctl",
+                version="0.1.0",
+                skill_content=content,
+                targets=targets,
+                custom_dir=getattr(args, "dir", None),
+            )
+            written_str = [str(p) for p in written]
+            if args.json:
+                _output({"name": "keenctl", "version": "0.1.0", "installed": written_str}, raw_json=True)
+            else:
+                print(f"keenctl skill installed to: {', '.join(written_str)}", file=sys.stderr)
+        return
 
     if args.password_stdin:
         password = sys.stdin.readline().strip()
@@ -798,6 +1348,9 @@ def main() -> None:
             sys.exit(1)
     else:
         password = os.getenv("KEENETIC_PASSWORD", "")
+        if not password:
+            creds = Credentials(service="keenctl", env_var="KEENETIC_PASSWORD")
+            password = creds.get(args.user) or ""
 
     client = KeeneticClient(
         host=args.host,
@@ -905,8 +1458,14 @@ def main() -> None:
             _output(res, raw_json=args.json)
 
         elif args.command == "interfaces":
-            res = client.get_interfaces(active_only=args.active)
-            _output(res, raw_json=args.json)
+            res = client.get_interfaces(
+                active_only=args.active,
+                type_filter=getattr(args, "type", None),
+            )
+            if args.json or not sys.stdout.isatty():
+                _output(res, raw_json=True)
+            else:
+                _format_interfaces_table(res, is_tty=True)
 
         elif args.command == "routes":
             res = client.get_routes()
@@ -1057,9 +1616,119 @@ def main() -> None:
                 else:
                     print("Component changes committed. Router is rebuilding firmware and will reboot.")
 
+        elif args.command == "client":
+            action = getattr(args, "client_action", None) or "list"
+            if action == "list":
+                hosts = client.get_hosts(active_only=getattr(args, "active", False))
+                if args.json or not sys.stdout.isatty():
+                    _output(hosts, raw_json=True)
+                else:
+                    _format_hosts_table(hosts, is_tty=True)
+            elif action == "register":
+                res = client.register_host(
+                    mac=args.mac,
+                    name=args.name,
+                    ip=args.ip,
+                    policy=args.policy,
+                )
+                _output(res, raw_json=args.json)
+            elif action == "unregister":
+                res = client.unregister_host(mac=args.mac)
+                _output(res, raw_json=args.json)
+            elif action == "set-policy":
+                res = client.set_host_policy(mac_or_ip=args.target, policy=args.policy)
+                _output(res, raw_json=args.json)
+
+        elif args.command == "policy":
+            action = getattr(args, "policy_action", None) or "list"
+            if action == "list":
+                show_clients = getattr(args, "clients", False)
+                policies = client.get_policies_summary()
+                if args.json or not sys.stdout.isatty():
+                    _output(policies, raw_json=True)
+                else:
+                    _format_policies_table(policies, show_clients=show_clients, is_tty=True)
+            elif action == "create":
+                res = client.create_policy(name=args.name, description=getattr(args, "description", ""))
+                _output(res, raw_json=args.json)
+            elif action == "delete":
+                res = client.delete_policy(name=args.name)
+                _output(res, raw_json=args.json)
+            elif action in ("enable", "permit"):
+                res = client.policy_enable_interface(policy=args.policy, interface=args.interface)
+                _output(res, raw_json=args.json)
+            elif action in ("disable", "deny"):
+                res = client.policy_disable_interface(policy=args.policy, interface=args.interface)
+                _output(res, raw_json=args.json)
+            elif action == "set-interfaces":
+                res = client.policy_set_interfaces(policy=args.policy, interfaces=args.interfaces)
+                _output(res, raw_json=args.json)
+
+        elif args.command in ("interface", "wg"):
+            is_wg = args.command == "wg" or getattr(args, "interface_action", None) == "wg"
+            if is_wg:
+                wg_action = getattr(args, "wg_action", None) or "list"
+                if wg_action == "list":
+                    res = client.get_wireguard_interfaces()
+                    if args.json:
+                        _output(res, raw_json=True)
+                    else:
+                        _format_wireguard_table(res, is_tty=sys.stdout.isatty())
+                elif wg_action == "import":
+                    cfg_path = args.config_file
+                    if cfg_path == "-":
+                        content = sys.stdin.read()
+                    else:
+                        content = Path(cfg_path).read_text(encoding="utf-8")
+                    res = client.import_wireguard(
+                        conf_content=content,
+                        name=args.name,
+                        description=getattr(args, "description", ""),
+                        up=not args.down,
+                    )
+                    _output(res, raw_json=args.json)
+
+        elif args.command == "ping":
+            res = client.ping_host(host=args.target, count=args.count)
+            if args.json or not sys.stdout.isatty():
+                _output(res, raw_json=True)
+            else:
+                print(res["output"])
+
+        elif args.command == "traceroute":
+            res = client.traceroute_host(host=args.target)
+            if args.json or not sys.stdout.isatty():
+                _output(res, raw_json=True)
+            else:
+                print(res["output"])
+
+        elif args.command == "pingcheck":
+            action = getattr(args, "pingcheck_action", None) or "list"
+            if action == "list":
+                res = client.get_pingcheck()
+                if args.json or not sys.stdout.isatty():
+                    _output(res, raw_json=True)
+                else:
+                    _format_pingcheck_table(res, is_tty=True)
+            elif action == "set":
+                res = client.set_pingcheck(
+                    interface=args.interface,
+                    profile_name=args.profile,
+                    host=args.target,
+                )
+                _output(res, raw_json=args.json)
+            elif action == "disable":
+                res = client.disable_pingcheck(interface=args.interface)
+                _output(res, raw_json=args.json)
+
     except KeeneticError as err:
         _format_error(err, raw_json=args.json)
-        sys.exit(1)
+        from .client import KeeneticAuthError, KeeneticConnectionError
+        if isinstance(err, KeeneticAuthError):
+            sys.exit(ExitCode.AUTHENTICATION_ERROR)
+        if isinstance(err, KeeneticConnectionError):
+            sys.exit(ExitCode.NETWORK_ERROR)
+        sys.exit(ExitCode.GENERAL_ERROR)
     finally:
         client.close()
 

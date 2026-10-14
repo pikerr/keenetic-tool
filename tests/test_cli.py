@@ -269,4 +269,55 @@ def test_services_cli_parser():
     assert args3.management is True
 
 
+def test_skill_cli_parser():
+    # skill show
+    argv1 = ["skill", "show", "--json"]
+    norm1 = _normalize_argv(argv1)
+    args1 = build_parser().parse_args(norm1)
+    assert args1.command == "skill"
+    assert args1.skill_action == "show"
+    assert args1.json is True
+
+    # skill install --dir /custom/path
+    argv2 = ["skill", "install", "--dir", "/custom/skills", "--target", "gemini"]
+    norm2 = _normalize_argv(argv2)
+    args2 = build_parser().parse_args(norm2)
+    assert args2.command == "skill"
+    assert args2.skill_action == "install"
+    assert str(args2.dir) == "/custom/skills"
+    assert args2.target == "gemini"
+
+
+def test_fields_cli_parser():
+    argv = ["hosts", "--fields", "ip,name,mac", "--json"]
+    norm = _normalize_argv(argv)
+    args = build_parser().parse_args(norm)
+    assert args.command == "hosts"
+    assert args.fields == "ip,name,mac"
+    assert args.json is True
+
+
+def test_output_with_projection_and_redaction(capsys):
+    from keenctl.cli import _output
+    import json
+
+    sample_data = {
+        "status": "ok",
+        "password": "secret_password_123",
+        "hosts": [
+            {"ip": "192.168.1.10", "mac": "00:11:22:33:44:55", "secret_key": "tok-1"},
+            {"ip": "192.168.1.20", "mac": "AA:BB:CC:DD:EE:FF", "secret_key": "tok-2"},
+        ],
+    }
+
+    _output(sample_data, raw_json=True, fields="status,hosts.ip,password")
+    captured = capsys.readouterr().out.strip()
+    result = json.loads(captured)
+
+    assert result["status"] == "ok"
+    assert result["password"] == "[REDACTED]"
+    assert result["hosts"] == [{"ip": "192.168.1.10"}, {"ip": "192.168.1.20"}]
+
+
+
 
