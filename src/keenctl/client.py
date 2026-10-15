@@ -148,8 +148,8 @@ class KeeneticClient:
         self.raw_host = raw_host
         self.host = self._resolve_host(raw_host, ssl=self.ssl)
 
-        self.user = user or os.getenv("KEENETIC_USER") or "admin"
-        self.password = password or os.getenv("KEENETIC_PASSWORD") or ""
+        self.user = user if user is not None else (os.getenv("KEENETIC_USER") or "admin")
+        self.password = password if password is not None else (os.getenv("KEENETIC_PASSWORD") or "")
 
         # Unique cache file per host + user
         key = hashlib.sha256(f"{self.host}:{self.user}".encode()).hexdigest()[:16]

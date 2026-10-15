@@ -362,6 +362,29 @@ def test_router_profile_cli_args():
     assert args5.aliases == "local,lan"
 
 
+def test_schema_command(capsys, monkeypatch):
+    import json
+    from keenctl.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["keen", "schema", "--json"])
+    main()
+    captured = capsys.readouterr()
+    schema = json.loads(captured.out)
+
+    assert schema["name"] == "keenctl"
+    assert schema["alias"] == "keen"
+    assert "commands" in schema
+    assert len(schema["commands"]) >= 10
+
+    cmds = {c["name"]: c for c in schema["commands"]}
+    assert "doctor" in cmds
+    assert "reboot" in cmds
+    assert cmds["reboot"]["mutates"] is True
+    assert cmds["doctor"]["mutates"] is False
+    assert "interfaces list" in cmds or "interfaces" in cmds
+
+
+
 
 
 

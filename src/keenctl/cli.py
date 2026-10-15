@@ -14,6 +14,7 @@ from agent_cli_base import (
     ExitCode,
     check_skill_hint,
     install_skill,
+    introspect_parser,
     project_fields,
     redact_data,
 )
@@ -1381,7 +1382,42 @@ def build_parser() -> argparse.ArgumentParser:
     router_rm_p = router_sub.add_parser("remove", aliases=["rm"], help="Remove a router profile")
     router_rm_p.add_argument("name", help="Profile name to remove")
 
+    # schema (machine-readable command map & projection fields for AI agents)
+    subparsers.add_parser(
+        "schema",
+        help="Output machine-readable JSON schema of all commands and projection fields for AI agents",
+    )
+
     return parser
+
+
+KEEN_PROJECTION_MAP: dict[str, list[str]] = {
+    "doctor": [
+        "status", "target", "version", "latency_ms", "uptime_seconds",
+        "checks.ping.status", "checks.auth.status", "checks.wan.status", "checks.dns.status", "issues"
+    ],
+    "interfaces list": [
+        "name", "type", "description", "connected", "state", "ip", "mask", "mac"
+    ],
+    "devices list": [
+        "mac", "ip", "name", "hostname", "interface", "active", "rxbytes", "txbytes"
+    ],
+    "routes list": [
+        "destination", "mask", "gateway", "interface", "metric", "source"
+    ],
+    "vlan list": [
+        "id", "name", "interface", "state"
+    ],
+    "hotspot list": [
+        "mac", "ip", "name", "rx_bytes", "tx_bytes", "uptime"
+    ],
+    "pingcheck list": [
+        "interface", "target", "profile", "status", "success_ratio", "last_check"
+    ],
+    "router list": [
+        "name", "host", "user", "active", "aliases", "description"
+    ],
+}
 
 
 def main() -> None:
@@ -1396,10 +1432,31 @@ def main() -> None:
     _bootstrap_default_registry(registry)
 
     # Passive skill hint for AI coding agents
-    if args.command not in ("skill", "router", "profile"):
+    if args.command not in ("skill", "schema", "router", "profile"):
         hint = check_skill_hint(app_name="keenctl", app_command="keenctl", app_version="0.1.0")
         if hint and not getattr(args, "quiet", False):
             print(hint, file=sys.stderr)
+
+    # Handle built-in schema subcommand without connecting to router
+    if args.command == "schema":
+        schema_data = introspect_parser(
+            parser,
+            app_name="keenctl",
+            app_alias="keen",
+            version="0.1.0",
+            description="Lightweight, zero-daemon control plane CLI and agent skill for Keenetic routers",
+            projection_map=KEEN_PROJECTION_MAP,
+            global_options=[
+                {"name": "--json", "takesValue": False, "description": "Force dense JSON output format"},
+                {"name": "--fields", "takesValue": True, "description": "Dot-notation GraphQL-style field projection (e.g. interfaces.name,interfaces.ip)"},
+                {"name": "-q", "short": "-q", "takesValue": False, "description": "Rule of Silence quiet mode (0 output on nominal)"},
+                {"name": "--router", "short": "-R", "takesValue": True, "description": "Select saved router profile or @alias"},
+                {"name": "--host", "short": "-H", "takesValue": True, "description": "Override router Host IP/domain"},
+                {"name": "--user", "short": "-u", "takesValue": True, "description": "Override router username"},
+            ],
+        )
+        _output(schema_data, raw_json=True)
+        return
 
     # Handle built-in skill subcommand without connecting to router
     if args.command == "skill":
