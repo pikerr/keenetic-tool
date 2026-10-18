@@ -1,27 +1,27 @@
 ---
-name: keenctl
-description: Control, inspect, and configure Keenetic routers via keenctl CLI (RCI HTTP API) on-demand. Use for router status, logs, diagnostic runbooks, VLAN segment isolation, or raw RCI mutations without background daemon overhead.
+name: keentool
+description: Control, inspect, and configure Keenetic routers via keentool CLI (RCI HTTP API) on-demand. Use for router status, logs, synthetic diagnostic runbooks, VLAN segment isolation, or raw RCI mutations without background daemon overhead.
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
-# Keenetic Router Control (`keen` / `keenctl`)
+# Keenetic Router Tool (`keentool` / `kt`)
 
-Use `keen` (alias `keenctl`) to inspect router status, logs, clients, interfaces, and execute configuration changes over KeeneticOS RCI HTTP API without background daemons.
+Use `keentool` (alias `kt` / `keen`) to inspect router status, logs, clients, interfaces, and execute configuration changes over KeeneticOS RCI HTTP API without background daemons.
 
 ## Authentication, Credentials & Multi-Router Profiles
 
-Credentials resolve in order from environment, local `.env`, or `~/.config/keenctl/.env`:
+Credentials resolve in order from environment, local `.env`, or `~/.config/keentool/.env` (with fallback to `~/.config/keenctl/.env`):
 - `KEENETIC_HOST`: Router IP, domain, or full URL (default: active profile or `192.168.1.1`).
 - `KEENETIC_USER`: Username (`admin` or configured admin user).
 - `KEENETIC_PASSWORD`: Password (or prompt via `-p` / `--password-stdin`).
 - `KEENETIC_SSL`: Optional boolean (`true`/`false`) to force HTTPS.
 
 ### Multi-Router Profiles & Alias Resolution
-Manage multiple routers via registry (`~/.config/keenctl/routers.json`):
-- Target any router by `@alias` prefix directly: `keen @110 doctor`, `keen @relay info`.
-- Explicit router selector: `keen -R site-110 info` or `keen --router relay doctor`.
-- Profile management: `keen router list`, `keen router use <name-or-alias>`, `keen router add <name> <host> [-a alias]`, `keen router rm <name>`.
+Manage multiple routers via registry (`~/.config/keentool/routers.json`):
+- Target any router by `@alias` prefix directly: `keentool @110 diag`, `keentool @relay info`.
+- Explicit router selector: `keentool -R site-110 info` or `keentool --router relay diag`.
+- Profile management: `keentool router list`, `keentool router use <name-or-alias>`, `keentool router add <name> <host> [-a alias]`, `keentool router rm <name>`.
 
 ---
 
@@ -32,25 +32,26 @@ Agents interacting with Keenetic routers MUST adhere to this 4-step lifecycle:
 ### Step 0: Target Verification
 If the user mentions a specific router (e.g. "10.110" or "relay"), verify targets:
 ```bash
-keen router list --json
+keentool router list --json
 # or invoke with alias prefix:
-keen @110 doctor --json
+keentool @110 diag --json
 ```
 
 ### Step 1: Parallel Health Diagnostic First
-**DO NOT** manually poke individual RCI endpoints or scrape raw conntrack before running `doctor`:
+**DO NOT** manually poke individual RCI endpoints or scrape raw conntrack before running `diag`:
 ```bash
-keen doctor --json
+keentool diag --json
 ```
 - Performs a parallel synthetic health check in <5s (WAN, DNS, dead/unreplied conns, client flapping, system errors, service risks).
+- Canonical alias `doctor` is supported (`keentool doctor --json`).
 - Returns structured actionable issues with deterministic exit codes.
-- For background monitoring or cron, use `keen doctor --quiet` (`-q`): exits 0 with zero output when nominal.
+- For background monitoring or cron, use `keentool diag --quiet` (`-q`): exits 0 with zero output when nominal (Rule of Silence / L0 Sentry).
 
 ### Step 2: Dynamic Schema & Field Introspection
 **NEVER guess command flags or parse text `--help`.**  
 Inspect the live, machine-readable command tree and available projection fields directly from the binary:
 ```bash
-keen schema --json
+keentool schema --json
 ```
 The schema provides:
 - Complete command tree with `takesValue: boolean` (prevents hallucinating flags like `--yes true`).
@@ -59,16 +60,16 @@ The schema provides:
 
 To inspect specific subsets without burning tokens:
 ```bash
-keen schema --json --fields commands.name,commands.projection_fields
+keentool schema --json --fields commands.name,commands.projection_fields
 ```
 
 ### Step 3: Token-Efficient Queries via Field Projection (`--fields`)
 When querying heavy tables (interfaces, devices, routes, vlan), ALWAYS use `--fields` to request only needed keys:
 ```bash
-keen interfaces list --fields interfaces.name,interfaces.ip,interfaces.state
-keen devices list --fields devices.name,devices.ip,devices.active
+keentool interfaces list --fields interfaces.name,interfaces.ip,interfaces.state
+keentool devices list --fields devices.name,devices.ip,devices.active
 ```
-*Conntrack rule:* **NEVER** run unconstrained `keen conntrack` on production networks (>30 clients). Use `keen conntrack --unreplied --group` or filter by specific IP.
+*Conntrack rule:* **NEVER** run unconstrained `keentool conntrack` on production networks (>30 clients). Use `keentool conntrack --unreplied --group` or filter by specific IP.
 
 ---
 
@@ -78,7 +79,7 @@ keen devices list --fields devices.name,devices.ip,devices.active
    - Destructive mutations (`reboot`, `components commit`, `pingcheck disable`, RCI `post` / `delete`) strictly require `--yes` / `-y`.
    - Without `-y`, the command aborts with Exit Code 7. Stop and ask the human for confirmation before appending `-y`.
 2. **Outcome Unknown (Exit Code 14)**:
-   - If a mutation fails with timeout or unknown outcome, **NEVER perform an immediate blind retry**. First execute an idempotent read (`keen info` or `keen get show/...`) to verify router state.
+   - If a mutation fails with timeout or unknown outcome, **NEVER perform an immediate blind retry**. First execute an idempotent read (`keentool info` or `keentool get show/...`) to verify router state.
 
 ---
 

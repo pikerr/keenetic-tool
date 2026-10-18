@@ -1,7 +1,7 @@
 import pytest
 import httpx
 import json
-from keenctl.client import KeeneticClient, KeeneticCommandError
+from keentool.client import KeeneticClient, KeeneticCommandError
 
 def test_mock_rci_flow(tmp_path):
     # Mock transport simulating Keenetic Challenge-Response and RCI

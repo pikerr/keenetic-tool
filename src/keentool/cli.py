@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agent_cli_base import (
+from agent_tool_base import (
     Credentials,
     DeviceProfile,
     DeviceRegistry,
@@ -42,7 +42,7 @@ def _parse_env_file(path: Path) -> None:
 
 
 def _load_env_file() -> None:
-    """Load .env from cwd/parents, falling back to ~/.config/keenctl/.env."""
+    """Load .env from cwd/parents, falling back to ~/.config/keentool/.env (or legacy ~/.config/keenctl/.env)."""
     cwd = Path.cwd()
     for directory in [cwd, *cwd.parents]:
         env_path = directory / ".env"
@@ -51,7 +51,9 @@ def _load_env_file() -> None:
             break
 
     xdg_config = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"))
-    global_env = xdg_config / "keenctl" / ".env"
+    global_env = xdg_config / "keentool" / ".env"
+    if not global_env.is_file():
+        global_env = xdg_config / "keenctl" / ".env"
     _parse_env_file(global_env)
 
 
@@ -100,7 +102,7 @@ def _format_router_table(profiles: list[dict[str, Any]], is_tty: bool = True) ->
 
 
 def _bootstrap_default_registry(registry: DeviceRegistry) -> None:
-    """Bootstrap registry from existing ~/.config/keenctl/.env if routers.json doesn't exist."""
+    """Bootstrap registry from existing ~/.config/keentool/.env if routers.json doesn't exist."""
     if registry.file_path.is_file():
         return
     env_host = os.getenv("KEENETIC_HOST")
@@ -118,7 +120,7 @@ def _bootstrap_default_registry(registry: DeviceRegistry) -> None:
         registry.add(profile, make_active=True)
         env_pass = os.getenv("KEENETIC_PASSWORD")
         if env_pass:
-            creds = Credentials(service="keenctl")
+            creds = Credentials(service="keentool")
             creds.set(f"{env_user}@{env_host}", env_pass)
             creds.set(p_name, env_pass)
 
@@ -334,7 +336,7 @@ def _format_wifi_table(stations: list[dict[str, Any]], is_tty: bool = True) -> N
             print(line)
 
 
-def _format_doctor_report(diag: dict[str, Any], is_tty: bool = True) -> None:
+def _format_diag_report(diag: dict[str, Any], is_tty: bool = True) -> None:
     status = diag.get("status", "ok")
     system = diag.get("system", {})
     checks = diag.get("checks", {})
@@ -409,6 +411,9 @@ def _format_doctor_report(diag: dict[str, Any], is_tty: bool = True) -> None:
         if rec:
             print(f"   {dim}Recommendation:{reset} {rec}")
         print()
+
+
+_format_doctor_report = _format_diag_report
 
 
 def _format_size(size_bytes: int) -> str:
@@ -1015,8 +1020,8 @@ def _normalize_argv(argv: list[str]) -> list[str]:
             global_args.append(arg)
             i += 1
         else:
-            if arg == "diagnose":
-                arg = "doctor"
+            if arg in ("doctor", "diagnose"):
+                arg = "diag"
             other_args.append(arg)
             i += 1
 
@@ -1026,7 +1031,7 @@ def _normalize_argv(argv: list[str]) -> list[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="keenctl",
+        prog="keentool",
         description="Lightweight RCI control plane for Keenetic routers",
     )
     parser.add_argument(
@@ -1111,9 +1116,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     wifi_p = subparsers.add_parser("wifi", help="Inspect connected Wi-Fi stations and signal metrics")
 
-    doctor_p = subparsers.add_parser(
-        "doctor",
-        aliases=["diagnose"],
+    diag_p = subparsers.add_parser(
+        "diag",
+        aliases=["doctor", "diagnose"],
         help="Run comprehensive automated network health check",
     )
 
@@ -1349,7 +1354,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc_dis_p.add_argument("interface", help="Interface name")
 
     # skill (manage agent skill)
-    skill_p = subparsers.add_parser("skill", help="Inspect and install agent skill for keenctl")
+    skill_p = subparsers.add_parser("skill", help="Inspect and install agent skill for keentool")
     skill_sub = skill_p.add_subparsers(dest="skill_action", required=False)
 
     skill_show_p = skill_sub.add_parser("show", help="Display SKILL.md content")
@@ -1392,6 +1397,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 KEEN_PROJECTION_MAP: dict[str, list[str]] = {
+    "diag": [
+        "status", "target", "version", "latency_ms", "uptime_seconds",
+        "checks.ping.status", "checks.auth.status", "checks.wan.status", "checks.dns.status", "issues"
+    ],
     "doctor": [
         "status", "target", "version", "latency_ms", "uptime_seconds",
         "checks.ping.status", "checks.auth.status", "checks.wan.status", "checks.dns.status", "issues"
@@ -1428,12 +1437,12 @@ def main() -> None:
     args = parser.parse_args(normalized_argv)
     _CURRENT_FIELDS = getattr(args, "fields", None)
 
-    registry = DeviceRegistry(service="keenctl")
+    registry = DeviceRegistry(service="keentool")
     _bootstrap_default_registry(registry)
 
     # Passive skill hint for AI coding agents
     if args.command not in ("skill", "schema", "router", "profile"):
-        hint = check_skill_hint(app_name="keenctl", app_command="keenctl", app_version="0.1.0")
+        hint = check_skill_hint(app_name="keentool", app_command="keentool", app_version="0.2.0")
         if hint and not getattr(args, "quiet", False):
             print(hint, file=sys.stderr)
 
@@ -1441,9 +1450,9 @@ def main() -> None:
     if args.command == "schema":
         schema_data = introspect_parser(
             parser,
-            app_name="keenctl",
-            app_alias="keen",
-            version="0.1.0",
+            app_name="keentool",
+            app_alias="kt",
+            version="0.2.0",
             description="Lightweight, zero-daemon control plane CLI and agent skill for Keenetic routers",
             projection_map=KEEN_PROJECTION_MAP,
             global_options=[
@@ -1460,30 +1469,30 @@ def main() -> None:
 
     # Handle built-in skill subcommand without connecting to router
     if args.command == "skill":
-        skill_path = Path(__file__).resolve().parents[2] / "skills" / "keenctl" / "SKILL.md"
+        skill_path = Path(__file__).resolve().parents[2] / "skills" / "keentool" / "SKILL.md"
         if not skill_path.is_file():
-            skill_path = Path.cwd() / "skills" / "keenctl" / "SKILL.md"
-        content = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else "# keenctl\n"
+            skill_path = Path.cwd() / "skills" / "keentool" / "SKILL.md"
+        content = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else "# keentool\n"
         action = getattr(args, "skill_action", None) or "show"
         if action == "show":
             if args.json:
-                _output({"name": "keenctl", "content": content}, raw_json=True)
+                _output({"name": "keentool", "content": content}, raw_json=True)
             else:
                 print(content.rstrip())
         elif action == "install":
             targets = None if getattr(args, "target", "all") == "all" else [getattr(args, "target", "all")]
             written = install_skill(
-                app_name="keenctl",
-                version="0.1.0",
+                app_name="keentool",
+                version="0.2.0",
                 skill_content=content,
                 targets=targets,
                 custom_dir=getattr(args, "dir", None),
             )
             written_str = [str(p) for p in written]
             if args.json:
-                _output({"name": "keenctl", "version": "0.1.0", "installed": written_str}, raw_json=True)
+                _output({"name": "keentool", "version": "0.2.0", "installed": written_str}, raw_json=True)
             else:
-                print(f"keenctl skill installed to: {', '.join(written_str)}", file=sys.stderr)
+                print(f"keentool skill installed to: {', '.join(written_str)}", file=sys.stderr)
         return
 
     # Handle built-in router subcommand without connecting to router
@@ -1566,7 +1575,7 @@ def main() -> None:
     else:
         password = os.getenv("KEENETIC_PASSWORD", "")
         if not password:
-            creds = Credentials(service="keenctl", env_var="KEENETIC_PASSWORD")
+            creds = Credentials(service="keentool", env_var="KEENETIC_PASSWORD")
             password = (
                 creds.get(f"{effective_user}@{effective_host}")
                 or (creds.get(target_prof.name) if target_prof else None)
@@ -1659,7 +1668,7 @@ def main() -> None:
             else:
                 _format_wifi_table(stations, is_tty=True)
 
-        elif args.command == "doctor":
+        elif args.command in ("diag", "doctor", "diagnose"):
             diag = client.diagnose()
             diag["_target"] = {
                 "profile": target_prof.name if target_prof else None,
@@ -1669,7 +1678,7 @@ def main() -> None:
             if args.json or not sys.stdout.isatty():
                 _output(diag, raw_json=True)
             else:
-                _format_doctor_report(diag, is_tty=True)
+                _format_diag_report(diag, is_tty=True)
             if diag.get("status") == "critical":
                 sys.exit(ExitCode.PROVIDER_ERROR)
 

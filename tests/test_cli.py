@@ -1,6 +1,6 @@
 import pytest
 import sys
-from keenctl.cli import build_parser, _normalize_argv
+from keentool.cli import build_parser, _normalize_argv
 
 def test_normalize_argv_flags():
     # Test -p info -> -p is a boolean flag, info is subcmd
@@ -79,13 +79,13 @@ def test_normalize_argv_flags():
 
 def test_load_env_file_priority_and_fallback(tmp_path, monkeypatch):
     import os
-    from keenctl.cli import _load_env_file
+    from keentool.cli import _load_env_file
 
     monkeypatch.delenv("KEENETIC_HOST", raising=False)
     monkeypatch.delenv("KEENETIC_USER", raising=False)
     monkeypatch.delenv("KEENETIC_PASSWORD", raising=False)
 
-    global_cfg_dir = tmp_path / "global_config" / "keenctl"
+    global_cfg_dir = tmp_path / "global_config" / "keentool"
     global_cfg_dir.mkdir(parents=True)
     (global_cfg_dir / ".env").write_text(
         "KEENETIC_HOST=https://global.router.local\nKEENETIC_USER=global_user\n",
@@ -108,8 +108,8 @@ def test_load_env_file_priority_and_fallback(tmp_path, monkeypatch):
 
 def test_format_error_json(capsys):
     import json
-    from keenctl.cli import _format_error
-    from keenctl.client import KeeneticConnectionError
+    from keentool.cli import _format_error
+    from keentool.client import KeeneticConnectionError
 
     err = KeeneticConnectionError(
         message="No route to host http://10.122.1.1",
@@ -127,8 +127,8 @@ def test_format_error_json(capsys):
 
 
 def test_format_error_text(capsys):
-    from keenctl.cli import _format_error
-    from keenctl.client import KeeneticAuthError
+    from keentool.cli import _format_error
+    from keentool.client import KeeneticAuthError
 
     err = KeeneticAuthError(
         message="Authentication failed for user 'admin'",
@@ -152,7 +152,7 @@ def test_log_cli_parser():
 
 
 def test_format_log_line():
-    from keenctl.cli import _format_log_line
+    from keentool.cli import _format_log_line
 
     entry = {
         "id": 105,
@@ -186,12 +186,17 @@ def test_doctor_and_wifi_cli_parser():
     argv_doc = ["doctor"]
     norm_doc = _normalize_argv(argv_doc)
     args_doc = build_parser().parse_args(norm_doc)
-    assert args_doc.command == "doctor"
+    assert args_doc.command == "diag"
 
     argv_diag = ["diagnose"]
     norm_diag = _normalize_argv(argv_diag)
     args_diag = build_parser().parse_args(norm_diag)
-    assert args_diag.command == "doctor"
+    assert args_diag.command == "diag"
+
+    argv_primary = ["diag"]
+    norm_primary = _normalize_argv(argv_primary)
+    args_primary = build_parser().parse_args(norm_primary)
+    assert args_primary.command == "diag"
 
     argv_wifi = ["wifi"]
     norm_wifi = _normalize_argv(argv_wifi)
@@ -298,7 +303,7 @@ def test_fields_cli_parser():
 
 
 def test_output_with_projection_and_redaction(capsys):
-    from keenctl.cli import _output
+    from keentool.cli import _output
     import json
 
     sample_data = {
@@ -325,7 +330,7 @@ def test_router_profile_cli_args():
     norm1 = _normalize_argv(argv1)
     args1 = build_parser().parse_args(norm1)
     assert args1.router == "110"
-    assert args1.command == "doctor"
+    assert args1.command == "diag"
     assert args1.json is True
 
     # Test -R flag
@@ -364,23 +369,23 @@ def test_router_profile_cli_args():
 
 def test_schema_command(capsys, monkeypatch):
     import json
-    from keenctl.cli import main
+    from keentool.cli import main
 
     monkeypatch.setattr(sys, "argv", ["keen", "schema", "--json"])
     main()
     captured = capsys.readouterr()
     schema = json.loads(captured.out)
 
-    assert schema["name"] == "keenctl"
-    assert schema["alias"] == "keen"
+    assert schema["name"] == "keentool"
+    assert schema["alias"] == "kt"
     assert "commands" in schema
     assert len(schema["commands"]) >= 10
 
     cmds = {c["name"]: c for c in schema["commands"]}
-    assert "doctor" in cmds
+    assert "diag" in cmds
     assert "reboot" in cmds
     assert cmds["reboot"]["mutates"] is True
-    assert cmds["doctor"]["mutates"] is False
+    assert cmds["diag"]["mutates"] is False
     assert "interfaces list" in cmds or "interfaces" in cmds
 
 

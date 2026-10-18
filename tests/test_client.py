@@ -1,7 +1,7 @@
 import pytest
 import httpx
 from pathlib import Path
-from keenctl.client import KeeneticClient, KeeneticAuthError
+from keentool.client import KeeneticClient, KeeneticAuthError
 
 def test_client_init(tmp_path):
     client = KeeneticClient(
@@ -118,7 +118,7 @@ def test_get_interfaces_and_routes_mock(tmp_path):
 
 
 def test_transport_error_parsing_with_hints(tmp_path):
-    from keenctl.client import KeeneticConnectionError
+    from keentool.client import KeeneticConnectionError
 
     client = KeeneticClient(host="http://10.122.1.1", user="admin", password="p", cache_dir=tmp_path)
 
@@ -140,7 +140,7 @@ def test_transport_error_parsing_with_hints(tmp_path):
 
 
 def test_http_404_html_parsing_with_hints(tmp_path):
-    from keenctl.client import KeeneticHttpError
+    from keentool.client import KeeneticHttpError
 
     client = KeeneticClient(host="http://192.168.1.1", user="admin", password="p", cache_dir=tmp_path)
 
@@ -279,7 +279,7 @@ def test_get_log_parsing_and_filtering(tmp_path):
 
 
 def test_get_conntrack_and_grouping(tmp_path):
-    from keenctl.client import group_unreplied_conntrack
+    from keentool.client import group_unreplied_conntrack
 
     mock_nat = [
         # Normal active connection
@@ -590,7 +590,7 @@ def test_diagnose_healthy_and_issues(tmp_path):
 
 
 def test_parse_keenetic_version():
-    from keenctl.client import parse_keenetic_version
+    from keentool.client import parse_keenetic_version
     assert parse_keenetic_version("5.1.7") == (5, 1)
     assert parse_keenetic_version("5.01.C.7.0-4") == (5, 1)
     assert parse_keenetic_version("4.02.B.1.0-1") == (4, 2)

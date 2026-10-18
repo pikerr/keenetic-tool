@@ -1,7 +1,7 @@
 [project]
-name = "keenctl"
-version = "0.1.0"
-description = "Lightweight, zero-daemon control plane CLI and agent skill for Keenetic routers"
+name = "keentool"
+version = "0.2.0"
+description = "Lightweight, zero-daemon control plane CLI and agent skill for Keenetic routers (Agentic Tool Architecture)"
 readme = "README.md"
 authors = [
     { name = "pikerr", email = "peter.bobov@gmail.com" }
@@ -9,15 +9,16 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28.1",
-    "agent-cli-base",
+    "agent-tool-base",
 ]
 
 [tool.uv.sources]
-agent-cli-base = { path = "../agent-cli-base", editable = true }
+agent-tool-base = { path = "../agent-tool-base", editable = true }
 
 [project.scripts]
-keenctl = "keenctl:main"
-keen = "keenctl:main"
+keentool = "keentool:main"
+kt = "keentool:main"
+keen = "keentool:main"
 
 [build-system]
 requires = ["uv_build>=0.12.13,<0.13.0"]

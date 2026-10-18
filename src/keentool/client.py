@@ -16,7 +16,7 @@ import httpx
 
 
 class KeeneticError(Exception):
-    """Base exception for keenctl errors."""
+    """Base exception for keentool errors."""
 
     def __init__(
         self,
@@ -133,8 +133,10 @@ class KeeneticClient:
         verify: bool = False,
         cache_dir: Path | None = None,
     ) -> None:
+        legacy_cache = Path.home() / ".cache" / "keenctl"
         self.cache_dir = (
-            cache_dir or Path.home() / ".cache" / "keenctl"
+            cache_dir
+            or (legacy_cache if legacy_cache.is_dir() else Path.home() / ".cache" / "keentool")
         )
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -357,7 +359,7 @@ class KeeneticClient:
             if login_resp.status_code != 200:
                 raise KeeneticAuthError(
                     message=f"Authentication failed for user '{self.user}' (status {login_resp.status_code})",
-                    hint="Invalid credentials. Check KEENETIC_USER and KEENETIC_PASSWORD in ~/.config/keenctl/.env.",
+                    hint="Invalid credentials. Check KEENETIC_USER and KEENETIC_PASSWORD in ~/.config/keentool/.env (or ~/.config/keenctl/.env).",
                     user=self.user,
                     host=self.host,
                 )
@@ -452,7 +454,7 @@ class KeeneticClient:
             config_text = json.dumps(config_text, indent=2)
 
         if destination is None:
-            state_dir = Path.home() / ".local" / "state" / "keenctl" / "backups"
+            state_dir = Path.home() / ".local" / "state" / "keentool" / "backups"
             state_dir.mkdir(parents=True, exist_ok=True)
             timestamp = time.strftime("%Y%m%d_%H%M%S")
             host_clean = self.host.replace("http://", "").replace("https://", "").replace(":", "_").replace("/", "")
