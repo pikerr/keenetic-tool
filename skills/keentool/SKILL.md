@@ -37,15 +37,18 @@ keentool router list --json
 keentool @110 diag --json
 ```
 
-### Step 1: Parallel Health Diagnostic First
+### Step 1: Parallel Health Diagnostic & Two-Speed Sentry
 **DO NOT** manually poke individual RCI endpoints or scrape raw conntrack before running `diag`:
 ```bash
-keentool diag --json
+keentool diag --json                 # Full strategic audit (includes posture & chronic issues)
+keentool diag --hot --quiet          # Hot sentry check: acute failures only (WAN, DNS, flapping)
+keentool diag --mute <CODE> --ttl 4h # Temporarily mute known issue with auto-expiring TTL
 ```
-- Performs a parallel synthetic health check in <5s (WAN, DNS, dead/unreplied conns, client flapping, system errors, service risks).
+- **Hot Ring (`--hot` / `--fast`):** For frequent 1-minute monitoring/sentries — ignores static posture (Telnet, SSL) and long-standing chronic connections, exiting 0 on nominal (Rule of Silence / L0 Sentry).
+- **Cold Ring (default `diag`):** Deep inspection for scheduled periodic audits (every 2–6 hours).
+- **Known Issue Muting:** `keentool diag --mute CONNTRACK_UNREPLIED --ttl 8h` suppresses alerts during maintenance.
 - Canonical alias `doctor` is supported (`keentool doctor --json`).
 - Returns structured actionable issues with deterministic exit codes.
-- For background monitoring or cron, use `keentool diag --quiet` (`-q`): exits 0 with zero output when nominal (Rule of Silence / L0 Sentry).
 
 ### Step 2: Dynamic Schema & Field Introspection
 **NEVER guess command flags or parse text `--help`.**  
