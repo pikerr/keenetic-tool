@@ -389,7 +389,56 @@ def test_schema_command(capsys, monkeypatch):
     assert "interfaces list" in cmds or "interfaces" in cmds
 
 
+def test_diag_cadence_hot_filtering(monkeypatch, capsys):
+    from unittest.mock import patch, MagicMock
+    from keentool.cli import main
 
+    mock_client = MagicMock()
+    mock_client.host = "http://10.0.0.1"
+    mock_client.user = "admin"
+    mock_diag_data = {
+        "status": "critical",
+        "system": {"model": "Peak", "uptime": 1000},
+        "checks": {"internet": {"status": "ok"}},
+        "issues": [
+            {
+                "code": "TELNET_ACTIVE",
+                "category": "services",
+                "severity": "info",
+                "temporal_class": "posture",
+                "title": "Telnet is active",
+                "recommendation": "Use SSH",
+            },
+            {
+                "code": "CONNTRACK_UNREPLIED",
+                "category": "conntrack",
+                "severity": "critical",
+                "temporal_class": "chronic",
+                "age_sec": 86400,
+                "title": "Old unreplied connection",
+                "recommendation": "Check policy",
+            },
+            {
+                "code": "GATEWAY_UNREACHABLE",
+                "category": "internet",
+                "severity": "critical",
+                "temporal_class": "acute",
+                "title": "Gateway down",
+                "recommendation": "Check uplink",
+            },
+        ],
+    }
+    mock_client.diagnose.return_value = mock_diag_data
 
+    with patch("keentool.cli.KeeneticClient", return_value=mock_client):
+        # Hot cadence should filter posture (TELNET_ACTIVE) and chronic (CONNTRACK_UNREPLIED)
+        monkeypatch.setattr(sys, "argv", ["keentool", "diag", "--hot", "--json"])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 11  # ExitCode.PROVIDER_ERROR for critical GATEWAY_UNREACHABLE
 
-
+        out = capsys.readouterr().out
+        import json
+        res = json.loads(out)
+        assert len(res["issues"]) == 1
+        assert res["issues"][0]["code"] == "GATEWAY_UNREACHABLE"

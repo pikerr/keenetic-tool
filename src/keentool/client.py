@@ -810,31 +810,40 @@ class KeeneticClient:
         if not internet_ok:
             gw_iface = net_info.get("gateway", {}).get("interface", "WAN") if isinstance(net_info, dict) else "WAN"
             issues.append({
+                "code": "INTERNET_DOWN",
                 "category": "internet",
                 "severity": "critical",
+                "temporal_class": "acute",
                 "title": "Internet connectivity is down",
                 "description": f"Global internet reachability check failed on gateway interface '{gw_iface}'.",
                 "recommendation": "Check WAN link, optical carrier, or ISP authentication.",
+                "actionable_fix": "Check WAN link, optical carrier, or ISP authentication.",
                 "entities": [gw_iface],
             })
         elif not gw_accessible:
             gw_addr = net_info.get("gateway", {}).get("address", "gateway") if isinstance(net_info, dict) else "gateway"
             issues.append({
+                "code": "GATEWAY_UNREACHABLE",
                 "category": "internet",
                 "severity": "critical",
+                "temporal_class": "acute",
                 "title": "Default gateway is unreachable",
                 "description": f"Gateway check failed on address '{gw_addr}'.",
                 "recommendation": "Verify ISP uplink gateway or modem connection.",
+                "actionable_fix": "Verify ISP uplink gateway or modem connection.",
                 "entities": [gw_addr],
             })
 
         if not dns_accessible:
             issues.append({
+                "code": "DNS_PROBE_FAILED",
                 "category": "dns",
                 "severity": "warning",
+                "temporal_class": "acute",
                 "title": "DNS probe failed on WAN uplink",
                 "description": "Router probe failed to resolve internet test domains.",
                 "recommendation": "Check upstream DNS servers or DoT/DoH configuration.",
+                "actionable_fix": "Check upstream DNS servers or DoT/DoH configuration.",
                 "entities": [],
             })
 
@@ -848,6 +857,7 @@ class KeeneticClient:
                 proto = g.get("protocol", "")
                 if pkts >= 10 or (conns >= 2 and proto == "TCP") or (pkts >= 5 and proto == "TCP"):
                     sev = "critical" if pkts >= 1000 else "warning"
+                    is_chronic = pkts >= 1000
                     svc = f" ({g['service']})" if g.get("service") else ""
                     sources_str = ", ".join(g["sources"][:5])
                     desc = f"{conns} dead connection(s) ({pkts} unreplied packets) to {g['dst']}:{g.get('dport')}{svc} from {sources_str}"
@@ -855,11 +865,15 @@ class KeeneticClient:
                     if any("[" in s for s in g.get("sources", [])):
                         rec = "Device is routed via a custom policy (e.g. VPN). Verify if target port is blocked by the tunnel, or assign device to Main policy."
                     issues.append({
+                        "code": "CONNTRACK_UNREPLIED",
                         "category": "conntrack",
                         "severity": sev,
+                        "temporal_class": "chronic" if is_chronic else "acute",
+                        "age_sec": float(pkts * 10) if is_chronic else None,
                         "title": f"Unreplied traffic to {g['dst']}:{g.get('dport')}{svc}",
                         "description": desc,
                         "recommendation": rec,
+                        "actionable_fix": rec,
                         "entities": [g["dst"], *[s.split()[0] for s in g["sources"]]],
                     })
         except Exception:
@@ -888,11 +902,14 @@ class KeeneticClient:
                 name = h_info.get("name") or "Unknown"
                 ip = h_info.get("ip") or mac
                 issues.append({
+                    "code": "CLIENT_FLAPPING",
                     "category": "clients",
                     "severity": "warning",
+                    "temporal_class": "acute",
                     "title": f"Client flapping detected: {name} ({mac})",
                     "description": f"Host {ip} ({name}) recorded {cnt} deauth/DHCP reconnect events in recent logs.",
                     "recommendation": "Device may be rebooting due to cloud disconnects, power issues, or unstable Wi-Fi signal.",
+                    "actionable_fix": "Device may be rebooting due to cloud disconnects, power issues, or unstable Wi-Fi signal.",
                     "entities": [mac, ip],
                 })
 
@@ -901,11 +918,14 @@ class KeeneticClient:
             rssi = st.get("rssi")
             if rssi is not None and rssi < -82:
                 issues.append({
+                    "code": "WIFI_WEAK_SIGNAL",
                     "category": "clients",
                     "severity": "info",
+                    "temporal_class": "posture",
                     "title": f"Weak Wi-Fi signal: {st.get('name') or st.get('mac')} ({rssi} dBm)",
                     "description": f"Station {st.get('ip') or st.get('mac')} has low signal ({rssi} dBm) on {st.get('ap')}.",
                     "recommendation": "Move client closer to router or add an extender.",
+                    "actionable_fix": "Move client closer to router or add an extender.",
                     "entities": [st.get("mac", "")],
                 })
 
@@ -917,11 +937,14 @@ class KeeneticClient:
         if err_entries:
             services = sorted({e.get("ident", "unknown") for e in err_entries})
             issues.append({
+                "code": "SYSTEM_LOG_ERRORS",
                 "category": "log",
                 "severity": "warning",
+                "temporal_class": "acute",
                 "title": f"{len(err_entries)} system error(s) logged in recent events",
                 "description": f"Services reporting errors: {', '.join(services)}. Latest: {err_entries[-1].get('message', '')}",
                 "recommendation": "Inspect system log via 'keen log -l error' for troubleshooting.",
+                "actionable_fix": "Inspect system log via 'keen log -l error' for troubleshooting.",
                 "entities": services,
             })
 
@@ -939,42 +962,54 @@ class KeeneticClient:
                 if sname == "telnet":
                     if "public" in sec:
                         issues.append({
+                            "code": "TELNET_WAN_EXPOSED",
                             "category": "services",
                             "severity": "critical",
+                            "temporal_class": "posture",
                             "title": "Unencrypted Telnet daemon exposed to WAN",
                             "description": "Telnet service is accessible from the public internet without encryption. Passwords and commands are sent in plaintext.",
                             "recommendation": "Disable public Telnet access ('no ip telnet public' or 'no service telnet'). Use SSH instead.",
+                            "actionable_fix": "Disable public Telnet access ('no ip telnet public' or 'no service telnet'). Use SSH instead.",
                             "entities": ["telnet", f"port {port_str}"],
                         })
                     else:
                         issues.append({
+                            "code": "TELNET_ACTIVE",
                             "category": "services",
                             "severity": "info",
+                            "temporal_class": "posture",
                             "title": "Unencrypted Telnet daemon is active",
                             "description": "Telnet service is active on local network (port 23). Traffic and authentication are unencrypted.",
                             "recommendation": "Use SSH for secure administration and consider disabling Telnet ('no service telnet').",
+                            "actionable_fix": "Use SSH for secure administration and consider disabling Telnet ('no service telnet').",
                             "entities": ["telnet", f"port {port_str}"],
                         })
 
                 # Check 2: SSH exposed to WAN
                 elif sname == "ssh" and "public" in sec:
                     issues.append({
+                        "code": "SSH_WAN_EXPOSED",
                         "category": "services",
                         "severity": "warning",
+                        "temporal_class": "posture",
                         "title": "SSH management daemon exposed to public WAN",
                         "description": "SSH daemon is accessible from the public internet, potentially exposed to brute-force attempts.",
                         "recommendation": "Ensure strong credentials, verify lockout policy ('ip ssh lockout-policy'), or restrict SSH to LAN/VPN ('no ip ssh public').",
+                        "actionable_fix": "Ensure strong credentials, verify lockout policy ('ip ssh lockout-policy'), or restrict SSH to LAN/VPN ('no ip ssh public').",
                         "entities": ["ssh", f"port {port_str}"],
                     })
 
                 # Check 3: Web UI without SSL exposed to public WAN
                 elif sname == "http" and sec == "public":
                     issues.append({
+                        "code": "HTTP_WAN_NO_SSL",
                         "category": "services",
                         "severity": "critical",
+                        "temporal_class": "posture",
                         "title": "Web UI / RCI exposed to WAN without SSL encryption",
                         "description": "Router web management interface is exposed to the internet over unencrypted HTTP.",
                         "recommendation": "Enable SSL and force HTTPS redirect ('ip http ssl enable' and 'ip http ssl redirect').",
+                        "actionable_fix": "Enable SSL and force HTTPS redirect ('ip http ssl enable' and 'ip http ssl redirect').",
                         "entities": ["http", f"port {port_str}"],
                     })
         except Exception:

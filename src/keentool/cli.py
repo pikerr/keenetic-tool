@@ -3,8 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from pathlib import Path
+import sys
+import time
 from typing import Any
 
 from agent_tool_base import (
@@ -12,9 +13,12 @@ from agent_tool_base import (
     DeviceProfile,
     DeviceRegistry,
     ExitCode,
+    SuppressionManager,
     check_skill_hint,
+    filter_issues_by_cadence,
     install_skill,
     introspect_parser,
+    parse_duration_sec,
     project_fields,
     redact_data,
 )
@@ -410,6 +414,13 @@ def _format_diag_report(diag: dict[str, Any], is_tty: bool = True) -> None:
         print(f"   {dim}Details:{reset}        {desc}")
         if rec:
             print(f"   {dim}Recommendation:{reset} {rec}")
+        print()
+
+    suppressed = diag.get("suppressed_issues", [])
+    if suppressed:
+        print(f"{dim}--- Muted / Suppressed ({len(suppressed)}) ---{reset}")
+        for s in suppressed:
+            print(f"  {dim}[MUTED] [{s.get('code', 'UNKNOWN')}] {s.get('title', '')}{reset}")
         print()
 
 
@@ -1121,6 +1132,44 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["doctor", "diagnose"],
         help="Run comprehensive automated network health check",
     )
+    diag_p.add_argument(
+        "--hot", "--fast",
+        dest="hot",
+        action="store_true",
+        help="Hot cadence: check only acute issues (liveness, WAN, DNS, flapping) ignoring posture/chronic",
+    )
+    diag_p.add_argument(
+        "--cadence",
+        choices=["hot", "cold", "all"],
+        default="all",
+        help="Execution cadence: hot (acute only), cold (deep posture/chronic), all (unfiltered; default)",
+    )
+    diag_p.add_argument(
+        "-q", "--quiet",
+        dest="quiet",
+        action="store_true",
+        help="Silent mode: zero output and exit 0 if healthy, exception-only output if issues found",
+    )
+    diag_p.add_argument(
+        "--mute",
+        metavar="CODE",
+        help="Temporarily mute an issue code (e.g. TELNET_ACTIVE or CONNTRACK_UNREPLIED)",
+    )
+    diag_p.add_argument(
+        "--unmute",
+        metavar="CODE",
+        help="Remove temporary mute on an issue code",
+    )
+    diag_p.add_argument(
+        "--ttl",
+        default="4h",
+        help="TTL duration for mute (e.g. 30m, 4h, 1d; default: 4h)",
+    )
+    diag_p.add_argument(
+        "--reason",
+        default="",
+        help="Reason for muting the issue",
+    )
 
     backup_p = subparsers.add_parser("backup", help="Download current running-config to file")
     backup_p.add_argument("-o", "--output", help="Destination file path")
@@ -1669,18 +1718,81 @@ def main() -> None:
                 _format_wifi_table(stations, is_tty=True)
 
         elif args.command in ("diag", "doctor", "diagnose"):
+            supp_mgr = SuppressionManager(service="keentool")
+            target_key = target_prof.name if target_prof else client.host
+
+            if getattr(args, "mute", None):
+                ttl_sec = parse_duration_sec(args.ttl)
+                fp = f"{target_key}:{args.mute}" if ":" not in args.mute else args.mute
+                supp = supp_mgr.mute(fp, ttl_sec, reason=args.reason or "Manually muted via CLI")
+                print(f"Muted '{fp}' for {args.ttl} (expires at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(supp.expires_at))}).")
+                sys.exit(0)
+
+            if getattr(args, "unmute", None):
+                fp = f"{target_key}:{args.unmute}" if ":" not in args.unmute else args.unmute
+                if supp_mgr.unmute(fp) or supp_mgr.unmute(args.unmute):
+                    print(f"Unmuted '{args.unmute}'.")
+                else:
+                    print(f"Suppression for '{args.unmute}' not found.")
+                sys.exit(0)
+
+            cadence = "hot" if getattr(args, "hot", False) else getattr(args, "cadence", "all")
+            quiet_mode = getattr(args, "quiet", False)
+
             diag = client.diagnose()
             diag["_target"] = {
                 "profile": target_prof.name if target_prof else None,
                 "host": client.host,
                 "user": client.user,
             }
+
+            raw_issues = diag.get("issues", [])
+            for iss in raw_issues:
+                if not iss.get("target"):
+                    iss["target"] = target_key
+
+            # Partition into active and suppressed
+            active_issues, suppressed_issues = supp_mgr.partition(raw_issues)
+
+            # Filter active issues by cadence
+            effective_issues = filter_issues_by_cadence(active_issues, cadence=cadence)
+
+            # Recalculate status based on effective issues
+            if any(i.get("severity") == "critical" for i in effective_issues):
+                effective_status = "critical"
+            elif any(i.get("severity") == "warning" for i in effective_issues):
+                effective_status = "warning"
+            else:
+                effective_status = "ok"
+
+            diag["status"] = effective_status
+            diag["issues"] = effective_issues
+            diag["suppressed_issues"] = suppressed_issues
+
+            is_healthy = effective_status == "ok"
+            exit_code = ExitCode.PROVIDER_ERROR if effective_status == "critical" else (1 if effective_status == "warning" else 0)
+
+            if quiet_mode:
+                if is_healthy:
+                    # RULE OF SILENCE: zero output, exit 0
+                    sys.exit(0)
+                else:
+                    # Exception-only output
+                    if args.json:
+                        _output(diag, raw_json=True)
+                    else:
+                        _format_diag_report(diag, is_tty=True)
+                    sys.exit(exit_code)
+
             if args.json or not sys.stdout.isatty():
                 _output(diag, raw_json=True)
             else:
                 _format_diag_report(diag, is_tty=True)
-            if diag.get("status") == "critical":
+
+            if effective_status == "critical":
                 sys.exit(ExitCode.PROVIDER_ERROR)
+            elif effective_status == "warning":
+                sys.exit(1)
 
 
         elif args.command == "backup":
