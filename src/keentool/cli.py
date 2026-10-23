@@ -945,10 +945,28 @@ def _format_pingcheck_table(pc_data: dict[str, Any], is_tty: bool = True) -> Non
     bold = "\033[1m" if is_tty else ""
     dim = "\033[2m" if is_tty else ""
     green = "\033[32m" if is_tty else ""
+    red = "\033[31m" if is_tty else ""
+    yellow = "\033[33m" if is_tty else ""
     reset = "\033[0m" if is_tty else ""
 
     profiles = pc_data.get("profiles", {})
     status = pc_data.get("status", [])
+
+    # Map attachments: profile -> list of {interface, status}
+    attachments: dict[str, list[dict[str, str]]] = {}
+    for entry in status:
+        if not isinstance(entry, dict):
+            continue
+        prof_name = entry.get("profile")
+        if not prof_name:
+            continue
+        if prof_name not in attachments:
+            attachments[prof_name] = []
+        if_map = entry.get("interface", {})
+        if isinstance(if_map, dict):
+            for ifname, ifinfo in if_map.items():
+                st = ifinfo.get("status", "unknown") if isinstance(ifinfo, dict) else "configured"
+                attachments[prof_name].append({"interface": ifname, "status": str(st)})
 
     print(f"{bold}=== Ping-Check Operational Profiles & Status ==={reset}\n")
 
@@ -960,11 +978,26 @@ def _format_pingcheck_table(pc_data: dict[str, Any], is_tty: bool = True) -> Non
         hosts = pdata.get("host", [])
         hosts_str = ", ".join(hosts) if hosts else "-"
         mode = pdata.get("mode", "icmp")
+        port = pdata.get("port")
+        mode_str = f"{mode}:{port}" if port else mode
         interval = pdata.get("update-interval", {}).get("seconds", "-")
         max_fails = pdata.get("max-fails", {}).get("count", "-")
-        print(f"Profile {bold}{prof_name}{reset} (mode: {mode}):")
+
+        attached = attachments.get(prof_name, [])
+        if attached:
+            att_strs = []
+            for att in attached:
+                st = att["status"]
+                st_color = green if st == "pass" else (red if st == "fail" else yellow)
+                att_strs.append(f"{att['interface']} [{st_color}{st}{reset}]")
+            attached_str = ", ".join(att_strs)
+        else:
+            attached_str = f"{dim}(none){reset}"
+
+        print(f"Profile {bold}{prof_name}{reset} (mode: {mode_str}):")
         print(f"  Targets:       {hosts_str}")
         print(f"  Interval:      {interval}s (max fails: {max_fails})")
+        print(f"  Attached to:   {attached_str}")
         print()
 
 
@@ -1394,13 +1427,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     pc_sub.add_parser("list", help="List ping-check profiles and status")
 
-    pc_set_p = pc_sub.add_parser("set", help="Configure ping-check on an interface")
+    # Interface attachment / detachment
+    pc_att_p = pc_sub.add_parser("attach", help="Attach a ping-check profile to an interface")
+    pc_att_p.add_argument("interface", help="Interface name (e.g. Wireguard1, GigabitEthernet1)")
+    pc_att_p.add_argument("profile", help="Profile name to attach (e.g. pool, default)")
+
+    pc_det_p = pc_sub.add_parser("detach", help="Detach ping-check from an interface")
+    pc_det_p.add_argument("interface", help="Interface name")
+
+    pc_set_p = pc_sub.add_parser("set", help="Configure ping-check on an interface (legacy / convenience)")
     pc_set_p.add_argument("interface", help="Interface name (e.g. Wireguard0, FastEthernet0/Vlan2)")
     pc_set_p.add_argument("--target", "-t", help="Target IP or hostname to probe")
     pc_set_p.add_argument("--profile", "-p", default="default", help="Profile name (default: 'default')")
 
-    pc_dis_p = pc_sub.add_parser("disable", help="Disable ping-check on an interface")
+    pc_dis_p = pc_sub.add_parser("disable", help="Disable ping-check on an interface (alias for detach)")
     pc_dis_p.add_argument("interface", help="Interface name")
+
+    # Profile CRUD management
+    pc_prof_p = pc_sub.add_parser("profile", help="Manage ping-check profiles (list, set, delete)")
+    pc_prof_sub = pc_prof_p.add_subparsers(dest="profile_action", required=False)
+
+    pc_prof_sub.add_parser("list", help="List ping-check profiles")
+
+    pc_prof_set_p = pc_prof_sub.add_parser("set", help="Create or update a ping-check profile")
+    pc_prof_set_p.add_argument("name", help="Profile name (e.g. pool, viabtc, direct)")
+    pc_prof_set_p.add_argument("--target", "-t", required=True, help="Target IP or hostname to probe (comma-separated for multiple)")
+    pc_prof_set_p.add_argument("--mode", "-m", choices=["icmp", "connect", "dns"], default="icmp", help="Check mode (default: icmp)")
+    pc_prof_set_p.add_argument("--port", "-p", type=int, default=None, help="TCP port (required for connect mode, e.g. 443)")
+    pc_prof_set_p.add_argument("--interval", "-i", type=int, default=5, help="Probe interval in seconds (default: 5)")
+    pc_prof_set_p.add_argument("--fails", "-f", type=int, default=3, help="Max fails before link declared down (default: 3)")
+
+    pc_prof_del_p = pc_prof_sub.add_parser("delete", help="Delete a ping-check profile")
+    pc_prof_del_p.add_argument("name", help="Profile name to delete")
 
     # skill (manage agent skill)
     skill_p = subparsers.add_parser("skill", help="Inspect and install agent skill for keentool")
@@ -2065,6 +2123,12 @@ def main() -> None:
                     _output(res, raw_json=True)
                 else:
                     _format_pingcheck_table(res, is_tty=True)
+            elif action == "attach":
+                res = client.attach_pingcheck(interface=args.interface, profile_name=args.profile)
+                _output(res, raw_json=args.json)
+            elif action == "detach":
+                res = client.detach_pingcheck(interface=args.interface)
+                _output(res, raw_json=args.json)
             elif action == "set":
                 res = client.set_pingcheck(
                     interface=args.interface,
@@ -2073,8 +2137,30 @@ def main() -> None:
                 )
                 _output(res, raw_json=args.json)
             elif action == "disable":
-                res = client.disable_pingcheck(interface=args.interface)
+                res = client.detach_pingcheck(interface=args.interface)
                 _output(res, raw_json=args.json)
+            elif action == "profile":
+                prof_action = getattr(args, "profile_action", None) or "list"
+                if prof_action == "list":
+                    res = client.get_pingcheck()
+                    if args.json or not sys.stdout.isatty():
+                        _output(res["profiles"], raw_json=True)
+                    else:
+                        _format_pingcheck_table(res, is_tty=True)
+                elif prof_action == "set":
+                    hosts = [h.strip() for h in args.target.split(",") if h.strip()]
+                    res = client.set_pingcheck_profile(
+                        name=args.name,
+                        host=hosts,
+                        mode=args.mode,
+                        port=args.port,
+                        interval=args.interval,
+                        max_fails=args.fails,
+                    )
+                    _output(res, raw_json=args.json)
+                elif prof_action == "delete":
+                    res = client.delete_pingcheck_profile(name=args.name)
+                    _output(res, raw_json=args.json)
 
     except KeeneticError as err:
         _format_error(err, raw_json=args.json)

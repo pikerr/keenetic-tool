@@ -432,3 +432,133 @@ def test_get_wireguard_interfaces_enrichment(monkeypatch):
     assert std_entry["is_amnezia"] is False
     assert std_entry["peers"] == []
 
+
+def test_pingcheck_parser_and_client(monkeypatch):
+    parser = build_parser()
+
+    # CLI parsing tests
+    args_att = parser.parse_args(["pingcheck", "attach", "Wireguard1", "pool"])
+    assert args_att.command == "pingcheck"
+    assert args_att.pingcheck_action == "attach"
+    assert args_att.interface == "Wireguard1"
+    assert args_att.profile == "pool"
+
+    args_det = parser.parse_args(["pingcheck", "detach", "Wireguard1"])
+    assert args_det.command == "pingcheck"
+    assert args_det.pingcheck_action == "detach"
+    assert args_det.interface == "Wireguard1"
+
+    args_prof_set = parser.parse_args([
+        "pingcheck", "profile", "set", "viabtc",
+        "-t", "btc.viabtc.io",
+        "-m", "connect",
+        "-p", "443",
+        "-i", "3",
+        "-f", "3",
+    ])
+    assert args_prof_set.command == "pingcheck"
+    assert args_prof_set.pingcheck_action == "profile"
+    assert args_prof_set.profile_action == "set"
+    assert args_prof_set.name == "viabtc"
+    assert args_prof_set.target == "btc.viabtc.io"
+    assert args_prof_set.mode == "connect"
+    assert args_prof_set.port == 443
+    assert args_prof_set.interval == 3
+    assert args_prof_set.fails == 3
+
+    args_prof_del = parser.parse_args(["pingcheck", "profile", "delete", "viabtc"])
+    assert args_prof_del.profile_action == "delete"
+    assert args_prof_del.name == "viabtc"
+
+    # Client method tests
+    client = KeeneticClient(host="192.168.1.1", user="admin", password="testpassword")
+    cmded: list[str] = []
+    posted: list[tuple[str, Any]] = []
+
+    monkeypatch.setattr(client, "cmd", lambda c: cmded.append(c) or {"status": "ok"})
+    monkeypatch.setattr(client, "post", lambda p, d: posted.append((p, d)) or {"status": "ok"})
+
+    # Test profile creation
+    res_prof = client.set_pingcheck_profile(
+        name="viabtc",
+        host="btc.viabtc.io",
+        mode="connect",
+        port=443,
+        interval=3,
+        max_fails=3,
+    )
+    assert res_prof["profile"] == "viabtc"
+    assert any("ping-check profile viabtc" in c for c in cmded)
+    assert any(p[0] == "ping-check/profile/viabtc" and p[1]["port"] == 443 for p in posted)
+
+    # Test interface attach
+    res_att = client.attach_pingcheck("Wireguard1", "viabtc")
+    assert res_att["status"] == "attached"
+    assert any("interface Wireguard1 ping-check profile viabtc" in c for c in cmded)
+
+    # Test interface detach
+    res_det = client.detach_pingcheck("Wireguard1")
+    assert res_det["status"] == "detached"
+    assert any("interface Wireguard1 no ping-check" in c for c in cmded)
+
+    # Test profile delete
+    res_del = client.delete_pingcheck_profile("viabtc")
+    assert res_del["status"] == "deleted"
+    assert any("no ping-check profile viabtc" in c for c in cmded)
+
+
+def test_diagnose_failover_unmonitored(monkeypatch):
+    client = KeeneticClient(host="192.168.1.1", user="admin", password="testpassword")
+
+    def fake_get(path: str):
+        if path == "ip/policy":
+            return {
+                "Policy1": {
+                    "description": "VPN Multi-WAN",
+                    "permit": [
+                        {"interface": "Wireguard3", "enabled": True},
+                        {"interface": "Wireguard1", "enabled": True},
+                        {"interface": "GigabitEthernet1", "enabled": True},
+                    ],
+                }
+            }
+        if path == "show/ping-check":
+            # Only GigabitEthernet1 has pingcheck, Wireguard3 and Wireguard1 lack it!
+            return {
+                "pingcheck": [
+                    {
+                        "profile": "isp-check",
+                        "interface": {"GigabitEthernet1": {"status": "pass"}},
+                    }
+                ]
+            }
+        if path == "show/interface":
+            return {
+                "Wireguard3": {"type": "Wireguard", "link": "up"},
+                "Wireguard1": {"type": "Wireguard", "link": "up"},
+                "GigabitEthernet1": {"type": "GigabitEthernet", "link": "up", "global": True},
+            }
+        return {}
+
+    monkeypatch.setattr(client, "get", fake_get)
+    monkeypatch.setattr(client, "get_conntrack", lambda **k: [])
+    monkeypatch.setattr(client, "get_log", lambda **k: [])
+    monkeypatch.setattr(client, "get_hosts", lambda **k: [])
+    monkeypatch.setattr(client, "get_wifi_associations", lambda **k: [])
+    monkeypatch.setattr(client, "get_services", lambda **k: [])
+
+    diag = client.diagnose()
+    unmonitored_issues = [i for i in diag["issues"] if i["code"] == "POLICY_FAILOVER_UNMONITORED"]
+    assert len(unmonitored_issues) == 2
+
+    # Wireguard3 (priority 1 tunnel) is critical
+    wg3_issue = next(i for i in unmonitored_issues if "Wireguard3" in i["entities"])
+    assert wg3_issue["severity"] == "critical"
+    assert "keentool pingcheck attach Wireguard3" in wg3_issue["actionable_fix"]
+
+    # Wireguard1 (priority 2 tunnel) is warning
+    wg1_issue = next(i for i in unmonitored_issues if "Wireguard1" in i["entities"])
+    assert wg1_issue["severity"] == "warning"
+    assert "keentool pingcheck attach Wireguard1" in wg1_issue["actionable_fix"]
+
+

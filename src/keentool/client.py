@@ -743,7 +743,7 @@ class KeeneticClient:
         issues: list[dict[str, Any]] = []
 
         # Fetch diagnostics in parallel
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
             fut_sys = executor.submit(lambda: self.get("show/system"))
             fut_ver = executor.submit(lambda: self.get("show/version"))
             fut_net = executor.submit(lambda: self.get("show/internet/status"))
@@ -752,6 +752,9 @@ class KeeneticClient:
             fut_hosts = executor.submit(lambda: self.get_hosts())
             fut_wifi = executor.submit(lambda: self.get_wifi_associations())
             fut_svcs = executor.submit(lambda: self.get_services(all_services=True))
+            fut_policies = executor.submit(lambda: self.get("ip/policy"))
+            fut_show_pc = executor.submit(lambda: self.get("show/ping-check"))
+            fut_show_ifaces = executor.submit(lambda: self.get("show/interface"))
 
             try:
                 sys_info = fut_sys.result()
@@ -785,6 +788,18 @@ class KeeneticClient:
                 service_list = fut_svcs.result()
             except Exception:
                 service_list = []
+            try:
+                policies_cfg = fut_policies.result()
+            except Exception:
+                policies_cfg = {}
+            try:
+                show_pc = fut_show_pc.result()
+            except Exception:
+                show_pc = {}
+            try:
+                show_ifaces = fut_show_ifaces.result()
+            except Exception:
+                show_ifaces = {}
 
         raw_up = sys_info.get("uptime", 0)
         try:
@@ -1015,6 +1030,84 @@ class KeeneticClient:
         except Exception:
             pass
 
+        # 8. Multi-WAN & Failover Ping-Check audit across routing policies
+        try:
+            monitored_ifaces: set[str] = set()
+            pc_list = show_pc.get("pingcheck", []) if isinstance(show_pc, dict) else []
+            for entry in pc_list:
+                if isinstance(entry, dict):
+                    if_map = entry.get("interface", {})
+                    if isinstance(if_map, dict):
+                        monitored_ifaces.update(if_map.keys())
+
+            # Audit custom routing policies
+            if isinstance(policies_cfg, dict):
+                for pol_id, pdata in policies_cfg.items():
+                    if not isinstance(pdata, dict):
+                        continue
+                    desc = pdata.get("description", "")
+                    permits = pdata.get("permit", [])
+                    active_ifaces: list[str] = []
+                    if isinstance(permits, list):
+                        for perm in permits:
+                            if isinstance(perm, dict) and perm.get("enabled") and not perm.get("no"):
+                                ifn = perm.get("interface", "")
+                                if ifn:
+                                    active_ifaces.append(ifn)
+
+                    if len(active_ifaces) > 1:
+                        # Non-terminal interfaces (all except the last fallback) MUST have ping-check
+                        non_terminal = active_ifaces[:-1]
+                        for idx, ifn in enumerate(non_terminal):
+                            if ifn not in monitored_ifaces:
+                                if_type = (show_ifaces.get(ifn, {}).get("type") or "").lower() if isinstance(show_ifaces, dict) else ""
+                                is_tunnel = any(t in if_type or t in ifn.lower() for t in ("wireguard", "openvpn", "sstp", "ipsec", "gre", "l2tp", "pptp", "wg"))
+                                sev = "critical" if (idx == 0 and is_tunnel) else "warning"
+                                pol_name_str = f"'{desc}' ({pol_id})" if desc else f"'{pol_id}'"
+                                issues.append({
+                                    "code": "POLICY_FAILOVER_UNMONITORED",
+                                    "category": "policies",
+                                    "severity": sev,
+                                    "temporal_class": "posture",
+                                    "title": f"Policy {pol_name_str}: interface '{ifn}' has no Ping-Check",
+                                    "description": (
+                                        f"Interface '{ifn}' is priority {idx + 1} of {len(active_ifaces)} in policy {pol_name_str}. "
+                                        f"Without Ping-Check, failover to subsequent interfaces will NOT trigger if upstream connectivity is lost."
+                                    ),
+                                    "recommendation": f"Configure and attach a Ping-Check profile: 'keentool pingcheck attach {ifn} <profile>'",
+                                    "actionable_fix": f"keentool pingcheck attach {ifn} <profile>",
+                                    "entities": [pol_id, ifn],
+                                })
+
+            # Audit Main policy if multiple WAN/defaultgw interfaces exist
+            if isinstance(show_ifaces, dict):
+                main_wans = [
+                    (ifn, ifdata.get("priority", 0))
+                    for ifn, ifdata in show_ifaces.items()
+                    if isinstance(ifdata, dict) and (ifdata.get("global") or ifdata.get("defaultgw"))
+                ]
+                main_wans.sort(key=lambda x: x[1], reverse=True)
+                if len(main_wans) > 1:
+                    main_non_term = main_wans[:-1]
+                    for idx, (ifn, _prio) in enumerate(main_non_term):
+                        if ifn not in monitored_ifaces:
+                            issues.append({
+                                "code": "MAIN_POLICY_FAILOVER_UNMONITORED",
+                                "category": "policies",
+                                "severity": "warning",
+                                "temporal_class": "posture",
+                                "title": f"Main policy: interface '{ifn}' has no Ping-Check",
+                                "description": (
+                                    f"Interface '{ifn}' is priority {idx + 1} of {len(main_wans)} in Main default routing. "
+                                    f"Without Ping-Check, failover to secondary WAN will not trigger upon silent link drops."
+                                ),
+                                "recommendation": f"Configure and attach a Ping-Check profile: 'keentool pingcheck attach {ifn} <profile>'",
+                                "actionable_fix": f"keentool pingcheck attach {ifn} <profile>",
+                                "entities": ["Main", ifn],
+                            })
+        except Exception:
+            pass
+
         # Determine status
         if any(i["severity"] == "critical" for i in issues):
             overall_status = "critical"
@@ -1035,6 +1128,10 @@ class KeeneticClient:
             "conntrack": {
                 "status": "warn" if any(i["category"] == "conntrack" for i in issues) else "ok",
                 "unreplied_groups": len(grouped_unreplied),
+            },
+            "policies": {
+                "status": "warn" if any(i["category"] == "policies" for i in issues) else "ok",
+                "unmonitored_gateways": len([i for i in issues if i.get("code") in ("POLICY_FAILOVER_UNMONITORED", "MAIN_POLICY_FAILOVER_UNMONITORED")]),
             },
             "clients": {
                 "status": "warn" if any(i["category"] == "clients" for i in issues) else "ok",
@@ -2229,34 +2326,80 @@ class KeeneticClient:
             "status": show_pc.get("pingcheck", []) if isinstance(show_pc, dict) else [],
         }
 
+    def set_pingcheck_profile(
+        self,
+        name: str,
+        host: list[str] | str,
+        mode: str = "icmp",
+        port: int | None = None,
+        interval: int = 5,
+        max_fails: int = 3,
+    ) -> dict[str, Any]:
+        """Create or update a ping-check profile."""
+        clean_name = name.strip()
+        hosts = [host.strip()] if isinstance(host, str) else [h.strip() for h in host if h.strip()]
+        if not hosts:
+            raise ValueError("At least one host/target must be specified")
+
+        # 1. Ensure profile is created in Keenetic CLI context
+        self.cmd(f"ping-check profile {clean_name}")
+
+        # 2. Configure parameters via RCI
+        payload: dict[str, Any] = {
+            "host": hosts,
+            "mode": mode,
+            "update-interval": {"seconds": int(interval)},
+            "max-fails": {"count": int(max_fails)},
+        }
+        if port is not None and mode == "connect":
+            payload["port"] = int(port)
+
+        self.post(f"ping-check/profile/{clean_name}", payload)
+        return {
+            "profile": clean_name,
+            "hosts": hosts,
+            "mode": mode,
+            "port": port if mode == "connect" else None,
+            "interval": interval,
+            "max_fails": max_fails,
+            "status": "configured",
+        }
+
+    def delete_pingcheck_profile(self, name: str) -> dict[str, Any]:
+        """Delete a ping-check profile."""
+        clean_name = name.strip()
+        self.cmd(f"no ping-check profile {clean_name}")
+        return {"profile": clean_name, "status": "deleted"}
+
+    def attach_pingcheck(self, interface: str, profile_name: str) -> dict[str, Any]:
+        """Attach a ping-check profile to a network interface."""
+        clean_iface = interface.strip()
+        clean_prof = profile_name.strip()
+        self.cmd(f"interface {clean_iface} ping-check profile {clean_prof}")
+        return {"interface": clean_iface, "profile": clean_prof, "status": "attached"}
+
+    def detach_pingcheck(self, interface: str) -> dict[str, Any]:
+        """Detach/disable ping-check on a network interface."""
+        clean_iface = interface.strip()
+        self.cmd(f"interface {clean_iface} no ping-check")
+        return {"interface": clean_iface, "status": "detached"}
+
     def set_pingcheck(
         self,
         interface: str,
         profile_name: str = "default",
         host: str | None = None,
     ) -> dict[str, Any]:
-        """Configure ping-check on an interface."""
+        """Configure ping-check on an interface (backward-compatible)."""
         clean_iface = interface.strip()
+        prof = profile_name.strip()
         if host:
-            # If a host is given, ensure profile exists or configure interface profile
-            prof = profile_name.strip()
-            self.post(f"ping-check/profile/{prof}", {
-                "host": [host.strip()],
-                "mode": "connect",
-                "update-interval": {"seconds": 5},
-                "max-fails": {"count": 3},
-            })
-            self.cmd(f"interface {clean_iface} ping-check profile {prof}")
-        else:
-            self.cmd(f"interface {clean_iface} ping-check profile {profile_name.strip()}")
-
-        return {"interface": clean_iface, "profile": profile_name, "status": "configured"}
+            self.set_pingcheck_profile(name=prof, host=host, mode="connect", interval=5, max_fails=3)
+        return self.attach_pingcheck(clean_iface, prof)
 
     def disable_pingcheck(self, interface: str) -> dict[str, Any]:
-        """Disable ping-check on an interface."""
-        clean_iface = interface.strip()
-        self.cmd(f"interface {clean_iface} no ping-check")
-        return {"interface": clean_iface, "status": "disabled"}
+        """Disable ping-check on an interface (backward-compatible)."""
+        return self.detach_pingcheck(interface)
 
     def close(self) -> None:
         self._client.close()
