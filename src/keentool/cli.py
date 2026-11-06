@@ -446,34 +446,47 @@ def _format_components_table(comps: list[dict[str, Any]], is_tty: bool = True) -
     dim = "\033[2m" if is_tty else ""
     green = "\033[32m" if is_tty else ""
     cyan = "\033[36m" if is_tty else ""
+    yellow = "\033[33m" if is_tty else ""
     reset = "\033[0m" if is_tty else ""
 
     installed_count = sum(1 for c in comps if c.get("installed"))
     title = f"KeeneticOS Components ({installed_count} installed, {len(comps)} listed):"
     print(f"{bold}{title}{reset}\n")
 
-    hdr_fmt = "{:<24}  {:<12}  {:>8}  {:<15}  {}"
-    header = hdr_fmt.format("NAME", "STATUS", "SIZE", "GROUP", "DESCRIPTION")
+    hdr_fmt = "{:<26}  {:<12}  {:>8}  {}"
+    header = hdr_fmt.format("NAME", "STATUS", "SIZE", "DESCRIPTION")
     print(f"{bold}{header}{reset}")
-    print(f"{dim}{'-' * 95}{reset}")
+    print(f"{dim}{'-' * 85}{reset}")
 
+    # Group components by group category
+    groups: dict[str, list[dict[str, Any]]] = {}
     for c in comps:
-        name = c.get("name", "")
-        is_inst = c.get("installed", False)
-        status_str = "installed" if is_inst else "available"
-        status_colored = f"{green}{status_str}{reset}" if is_inst else f"{dim}{status_str}{reset}"
-        size_str = _format_size(c.get("size", 0))
-        grp = c.get("group", "")
-        desc = c.get("description", "")
+        grp = c.get("group") or "Other"
+        groups.setdefault(grp, []).append(c)
 
-        amnezia = c.get("amnezia")
-        if amnezia and amnezia.get("supported"):
-            proto = amnezia.get("protocol", "AWG")
-            st = amnezia.get("status", "")
-            badge = f"[{cyan}AmneziaWG: {proto} {st}{reset}]"
-            desc = f"{desc} {badge}" if desc else badge
+    for grp_idx, (grp_name, items) in enumerate(groups.items()):
+        if grp_idx > 0:
+            print()
+        # Group section header banner in the Name column
+        grp_inst = sum(1 for item in items if item.get("installed"))
+        print(f"{bold}{yellow}▶ {grp_name}{reset} {dim}({grp_inst}/{len(items)} installed){reset}")
 
-        print(hdr_fmt.format(name, status_colored, size_str, grp, desc))
+        for c in items:
+            name = c.get("name", "")
+            is_inst = c.get("installed", False)
+            status_str = "installed" if is_inst else "available"
+            status_colored = f"{green}{status_str}{reset}" if is_inst else f"{dim}{status_str}{reset}"
+            size_str = _format_size(c.get("size", 0))
+            desc = c.get("description", "")
+
+            amnezia = c.get("amnezia")
+            if amnezia and amnezia.get("supported"):
+                proto = amnezia.get("protocol", "AWG")
+                st = amnezia.get("status", "")
+                badge = f"[{cyan}AmneziaWG: {proto} {st}{reset}]"
+                desc = f"{desc} {badge}" if desc else badge
+
+            print(hdr_fmt.format(f"  {name}", status_colored, size_str, desc))
 
 
 def _format_update_table(status: dict[str, Any], is_tty: bool = True) -> None:
