@@ -2101,7 +2101,9 @@ def main() -> None:
                     _format_update_table(upd_status, is_tty=True)
 
         elif args.command in ("update", "upgrade"):
-            if getattr(args, "apply", False):
+            # If user explicitly called 'upgrade' or passed --apply/--commit: trigger commit
+            should_apply = getattr(args, "apply", False) or (args.command == "upgrade" and not getattr(args, "check", False))
+            if should_apply:
                 if not args.yes and sys.stdin.isatty():
                     ans = input("Warning: applying updates / committing components will REBOOT the router (~2-3 min downtime). Proceed? [y/N]: ").strip().lower()
                     if ans not in ("y", "yes"):
