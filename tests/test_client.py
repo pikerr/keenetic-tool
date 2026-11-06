@@ -1,3 +1,4 @@
+import json
 import pytest
 import httpx
 from pathlib import Path
@@ -934,6 +935,53 @@ def test_capabilities_sstp(tmp_path):
     assert caps["vpn"]["sstp"]["installed"] is True
     assert caps["vpn"]["sstp"]["server_installed"] is True
     client.close()
+
+
+def test_get_update_status(tmp_path):
+    client = KeeneticClient(host="http://router.local", user="admin", password="p", cache_dir=tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "show/version" in url_str:
+            return httpx.Response(200, json={
+                "model": "Peak (KN-2710)",
+                "release": "5.01.C.5.0-0",
+                "title": "5.1.5",
+                "sandbox": "preview",
+            })
+        if request.method == "POST":
+            body = json.loads(request.content.decode("utf-8")) if request.content else []
+            cmd = ""
+            if isinstance(body, list) and len(body) > 0 and isinstance(body[0], dict):
+                cmd = body[0].get("parse", "")
+            if "stable" in cmd:
+                return httpx.Response(200, json=[{"parse": {"firmware": {"version": "5.01.C.8.0-2", "title": "5.1.8"}}}])
+            elif "preview" in cmd:
+                return httpx.Response(200, json=[{"parse": {"firmware": {"version": "5.02.B.3.0-2", "title": "5.2 Beta 3"}}}])
+            else:
+                return httpx.Response(200, json=[{"parse": {"firmware": {"version": "5.02.B.3.0-2", "title": "5.2 Beta 3"}}}])
+        return httpx.Response(200, json={})
+
+    client._client = httpx.Client(transport=httpx.MockTransport(handler))
+    upd = client.get_update_status()
+
+    assert upd["current_version"] == "5.01.C.5.0-0"
+    assert upd["current_title"] == "5.1.5"
+    assert upd["active_channel"] == "preview"
+    assert len(upd["channels"]) == 3
+
+    stable_ch = next(c for c in upd["channels"] if c["channel"] == "stable")
+    assert stable_ch["target_title"] == "5.1.8"
+    assert stable_ch["update_available"] is True
+    assert stable_ch["is_active"] is False
+
+    preview_ch = next(c for c in upd["channels"] if c["channel"] == "preview")
+    assert preview_ch["target_title"] == "5.2 Beta 3"
+    assert preview_ch["update_available"] is True
+    assert preview_ch["is_active"] is True
+
+    client.close()
+
 
 
 

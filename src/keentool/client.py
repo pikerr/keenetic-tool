@@ -1473,9 +1473,11 @@ class KeeneticClient:
         if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
             res = res[0].get("parse", res[0])
         if isinstance(res, dict) and res.get("continued") and "component" not in res:
-            for _ in range(5):
+            for _ in range(12):
                 time.sleep(0.5)
                 res = self.cmd(cmd_str)
+                if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+                    res = res[0].get("parse", res[0])
                 if isinstance(res, dict) and "component" in res:
                     break
 
@@ -1571,6 +1573,56 @@ class KeeneticClient:
     def commit_components(self) -> dict[str, Any]:
         """Commit queued component changes, triggering cloud firmware build and reboot."""
         return self.cmd("components commit")
+
+    def get_update_status(self) -> dict[str, Any]:
+        """Inspect current router firmware version, active channel, and check available updates across channels."""
+        ver_info = self.get("show/version") or {}
+        current_version = ver_info.get("release", "")
+        current_title = ver_info.get("title", "")
+        active_sandbox = ver_info.get("sandbox", "") or "preview"
+
+        channels = ["stable", "preview", "draft"]
+        channel_results: list[dict[str, Any]] = []
+
+        for ch in channels:
+            cmd_str = f"components list {ch}"
+            res = self.cmd(cmd_str)
+            if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+                res = res[0].get("parse", res[0])
+
+            if isinstance(res, dict) and res.get("continued") and "component" not in res:
+                for _ in range(12):
+                    time.sleep(0.5)
+                    res = self.cmd(cmd_str)
+                    if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+                        res = res[0].get("parse", res[0])
+                    if isinstance(res, dict) and ("component" in res or "firmware" in res):
+                        break
+
+            fw_data = res.get("firmware") if isinstance(res, dict) else None
+            loc_data = res.get("local") if isinstance(res, dict) else None
+
+            target_version = fw_data.get("version", "") if isinstance(fw_data, dict) else ""
+            target_title = fw_data.get("title", "") if isinstance(fw_data, dict) else ""
+
+            is_active_channel = (ch.lower() == active_sandbox.lower())
+            update_available = bool(target_version and target_version != current_version)
+
+            channel_results.append({
+                "channel": ch,
+                "is_active": is_active_channel,
+                "target_version": target_version,
+                "target_title": target_title,
+                "update_available": update_available,
+            })
+
+        return {
+            "current_version": current_version,
+            "current_title": current_title,
+            "active_channel": active_sandbox,
+            "model": ver_info.get("model", ""),
+            "channels": channel_results,
+        }
 
     def get_services(
         self,

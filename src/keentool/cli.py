@@ -476,6 +476,49 @@ def _format_components_table(comps: list[dict[str, Any]], is_tty: bool = True) -
         print(hdr_fmt.format(name, status_colored, size_str, grp, desc))
 
 
+def _format_update_table(status: dict[str, Any], is_tty: bool = True) -> None:
+    bold = "\033[1m" if is_tty else ""
+    dim = "\033[2m" if is_tty else ""
+    green = "\033[32m" if is_tty else ""
+    yellow = "\033[33m" if is_tty else ""
+    cyan = "\033[36m" if is_tty else ""
+    reset = "\033[0m" if is_tty else ""
+
+    cur_ver = status.get("current_version", "")
+    cur_title = status.get("current_title", "")
+    active_ch = status.get("active_channel", "")
+    model = status.get("model", "")
+
+    print(f"{bold}KeeneticOS Firmware Status & Channels ({model}):{reset}")
+    print(f"Current Version: {cyan}{cur_title}{reset} ({cur_ver}) | Active Channel: {bold}{active_ch}{reset}\n")
+
+    hdr_fmt = "{:<12}  {:<16}  {:<18}  {}"
+    header = hdr_fmt.format("CHANNEL", "TARGET TITLE", "TARGET VERSION", "STATUS")
+    print(f"{bold}{header}{reset}")
+    print(f"{dim}{'-' * 70}{reset}")
+
+    for ch_info in status.get("channels", []):
+        ch = ch_info.get("channel", "")
+        is_active = ch_info.get("is_active", False)
+        t_ver = ch_info.get("target_version") or "-"
+        t_title = ch_info.get("target_title") or "-"
+        upd_avail = ch_info.get("update_available", False)
+
+        ch_col = f"{bold}{ch} *{reset}" if is_active else ch
+
+        if not t_ver or t_ver == "-":
+            status_str = f"{dim}No image available{reset}"
+        elif upd_avail:
+            badge = "active channel" if is_active else "alternative channel"
+            status_str = f"{yellow}Update available ({badge}){reset}"
+        else:
+            status_str = f"{green}Up to date{reset}"
+
+        print(hdr_fmt.format(ch_col, t_title, t_ver, status_str))
+
+    print(f"\n{dim}* indicates currently configured update channel{reset}")
+
+
 def _format_capabilities_report(caps: dict[str, Any], is_tty: bool = True) -> None:
     bold = "\033[1m" if is_tty else ""
     dim = "\033[2m" if is_tty else ""
@@ -1332,6 +1375,12 @@ def build_parser() -> argparse.ArgumentParser:
     comp_commit_p = comp_sub.add_parser("commit", help="Commit component changes (rebuilds firmware and reboots)")
     comp_commit_p.add_argument("-y", "--yes", action="store_true", help="Bypass reboot confirmation prompt")
 
+    comp_check_p = comp_sub.add_parser("check-update", help="Check available firmware updates across channels")
+
+    # update / upgrade (firmware channels & update status)
+    upd_p = subparsers.add_parser("update", help="Inspect firmware release channels and check available updates")
+    upd_p.add_argument("--check", action="store_true", help="Check channels and available updates")
+
     # client (DHCP host management)
     client_p = subparsers.add_parser("client", help="Manage DHCP clients, static reservations, and policy assignments")
     client_sub = client_p.add_subparsers(dest="client_action", required=False)
@@ -2028,6 +2077,20 @@ def main() -> None:
                     _output({"status": "committing", "result": commit_res}, raw_json=True)
                 else:
                     print("Component changes committed. Router is rebuilding firmware and will reboot.")
+
+            elif action == "check-update":
+                upd_status = client.get_update_status()
+                if args.json or not sys.stdout.isatty():
+                    _output(upd_status, raw_json=True)
+                else:
+                    _format_update_table(upd_status, is_tty=True)
+
+        elif args.command == "update":
+            upd_status = client.get_update_status()
+            if args.json or not sys.stdout.isatty():
+                _output(upd_status, raw_json=True)
+            else:
+                _format_update_table(upd_status, is_tty=True)
 
         elif args.command == "client":
             action = getattr(args, "client_action", None) or "list"
