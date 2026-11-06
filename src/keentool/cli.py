@@ -1375,12 +1375,12 @@ def build_parser() -> argparse.ArgumentParser:
     comp_search_p.add_argument("query", help="Search keyword")
     comp_search_p.add_argument("--channel", "-c", default="", help="Update channel (e.g. stable, preview, draft)")
 
-    comp_inst_p = comp_sub.add_parser("install", help="Queue component for installation")
+    comp_inst_p = comp_sub.add_parser("add", aliases=["install"], help="Queue component for addition / installation")
     comp_inst_p.add_argument("component_name", help="Component name (e.g. wireguard, zerotier)")
     comp_inst_p.add_argument("--commit", action="store_true", help="Apply changes immediately (triggers router reboot)")
     comp_inst_p.add_argument("-y", "--yes", action="store_true", help="Bypass reboot confirmation prompt")
 
-    comp_rem_p = comp_sub.add_parser("remove", help="Queue component for removal")
+    comp_rem_p = comp_sub.add_parser("remove", aliases=["rm", "del"], help="Queue component for removal")
     comp_rem_p.add_argument("component_name", help="Component name (e.g. tor, dlna)")
     comp_rem_p.add_argument("--commit", action="store_true", help="Apply changes immediately (triggers router reboot)")
     comp_rem_p.add_argument("-y", "--yes", action="store_true", help="Bypass reboot confirmation prompt")
@@ -1391,8 +1391,10 @@ def build_parser() -> argparse.ArgumentParser:
     comp_check_p = comp_sub.add_parser("check-update", help="Check available firmware updates across channels")
 
     # update / upgrade (firmware channels & update status)
-    upd_p = subparsers.add_parser("update", help="Inspect firmware release channels and check available updates")
+    upd_p = subparsers.add_parser("update", aliases=["upgrade"], help="Inspect firmware release channels or apply updates")
     upd_p.add_argument("--check", action="store_true", help="Check channels and available updates")
+    upd_p.add_argument("--commit", "--apply", dest="apply", action="store_true", help="Commit pending component changes or trigger OS update and reboot")
+    upd_p.add_argument("-y", "--yes", action="store_true", help="Bypass reboot confirmation prompt")
 
     # client (DHCP host management)
     client_p = subparsers.add_parser("client", help="Manage DHCP clients, static reservations, and policy assignments")
@@ -2039,17 +2041,17 @@ def main() -> None:
                 else:
                     _format_components_table(comps, is_tty=True)
 
-            elif action == "install":
+            elif action in ("add", "install"):
                 client.install_component(args.component_name)
                 if not args.commit:
                     if args.json:
-                        _output({"status": "queued", "action": "install", "component": args.component_name}, raw_json=True)
+                        _output({"status": "queued", "action": "add", "component": args.component_name}, raw_json=True)
                     else:
-                        print(f"Component '{args.component_name}' queued for installation.")
-                        print("Run 'keen components commit' to build firmware and apply (warning: router will reboot).")
+                        print(f"Component '{args.component_name}' queued for addition.")
+                        print("Run 'keentool update --commit' or 'keentool components commit' to build firmware and apply (warning: router will reboot).")
                 else:
                     if not args.yes and sys.stdin.isatty():
-                        ans = input(f"Warning: installing '{args.component_name}' and committing will REBOOT the router (~2-3 min downtime). Proceed? [y/N]: ").strip().lower()
+                        ans = input(f"Warning: adding '{args.component_name}' and committing will REBOOT the router (~2-3 min downtime). Proceed? [y/N]: ").strip().lower()
                         if ans not in ("y", "yes"):
                             print("Aborted commit. Component remains queued.")
                             sys.exit(0)
@@ -2059,14 +2061,14 @@ def main() -> None:
                     else:
                         print(f"Component '{args.component_name}' committed. Router is rebuilding firmware and will reboot.")
 
-            elif action == "remove":
+            elif action in ("remove", "rm", "del"):
                 client.remove_component(args.component_name)
                 if not args.commit:
                     if args.json:
                         _output({"status": "queued", "action": "remove", "component": args.component_name}, raw_json=True)
                     else:
                         print(f"Component '{args.component_name}' queued for removal.")
-                        print("Run 'keen components commit' to build firmware and apply (warning: router will reboot).")
+                        print("Run 'keentool update --commit' or 'keentool components commit' to build firmware and apply (warning: router will reboot).")
                 else:
                     if not args.yes and sys.stdin.isatty():
                         ans = input(f"Warning: removing '{args.component_name}' and committing will REBOOT the router (~2-3 min downtime). Proceed? [y/N]: ").strip().lower()
@@ -2098,12 +2100,24 @@ def main() -> None:
                 else:
                     _format_update_table(upd_status, is_tty=True)
 
-        elif args.command == "update":
-            upd_status = client.get_update_status()
-            if args.json or not sys.stdout.isatty():
-                _output(upd_status, raw_json=True)
+        elif args.command in ("update", "upgrade"):
+            if getattr(args, "apply", False):
+                if not args.yes and sys.stdin.isatty():
+                    ans = input("Warning: applying updates / committing components will REBOOT the router (~2-3 min downtime). Proceed? [y/N]: ").strip().lower()
+                    if ans not in ("y", "yes"):
+                        print("Aborted.")
+                        sys.exit(0)
+                commit_res = client.commit_components()
+                if args.json:
+                    _output({"status": "committing", "result": commit_res}, raw_json=True)
+                else:
+                    print("Firmware update / component commit initiated. Router is building firmware and will reboot.")
             else:
-                _format_update_table(upd_status, is_tty=True)
+                upd_status = client.get_update_status()
+                if args.json or not sys.stdout.isatty():
+                    _output(upd_status, raw_json=True)
+                else:
+                    _format_update_table(upd_status, is_tty=True)
 
         elif args.command == "client":
             action = getattr(args, "client_action", None) or "list"
