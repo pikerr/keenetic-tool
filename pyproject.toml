@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-agent-tool-base = { path = "../agent-tool-base", editable = true }
+agent-tool-base = { git = "https://github.com/pikerr/agent-tool-base.git", tag = "v0.2.0" }
 
 [project.scripts]
 keentool = "keentool:main"

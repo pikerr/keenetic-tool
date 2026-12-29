@@ -14,8 +14,11 @@ from agent_tool_base import (
     DeviceRegistry,
     ExitCode,
     SuppressionManager,
+    ToolError,
+    assert_no_redacted,
     check_skill_hint,
     filter_issues_by_cadence,
+    format_grouped_issues,
     install_skill,
     introspect_parser,
     parse_duration_sec,
@@ -26,6 +29,7 @@ from agent_tool_base import (
 from .client import KeeneticClient, KeeneticError, group_unreplied_conntrack
 
 _CURRENT_FIELDS: str | None = None
+_UNMASK: bool = False
 
 
 def _parse_env_file(path: Path) -> None:
@@ -61,7 +65,12 @@ def _load_env_file() -> None:
     _parse_env_file(global_env)
 
 
-def _output(data: Any, raw_json: bool = False, fields: str | None = None) -> None:
+def _output(
+    data: Any,
+    raw_json: bool = False,
+    fields: str | None = None,
+    unmask: bool | None = None,
+) -> None:
     """Output data, adapting to TTY vs pipe/agent, with field projection and secret redaction."""
     is_tty = sys.stdout.isatty() and not raw_json
 
@@ -69,7 +78,9 @@ def _output(data: Any, raw_json: bool = False, fields: str | None = None) -> Non
     if effective_fields and data is not None:
         data = project_fields(data, effective_fields)
 
-    data = redact_data(data)
+    effective_unmask = _UNMASK if unmask is None else unmask
+    if not effective_unmask:
+        data = redact_data(data)
 
     if isinstance(data, (dict, list)):
         indent = 2 if is_tty else None
@@ -364,11 +375,15 @@ def _format_diag_report(diag: dict[str, Any], is_tty: bool = True) -> None:
     model = system.get("model", "Keenetic")
     release = system.get("release", "")
     dev_name = system.get("device_name", "")
-    try:
-        uptime_s = int(system.get("uptime", 0))
-    except (ValueError, TypeError):
-        uptime_s = 0
-    uptime_hrs = f"{uptime_s // 3600}h {(uptime_s % 3600) // 60}m"
+    raw_uptime = system.get("uptime")
+    if raw_uptime is None:
+        uptime_hrs = "N/A"
+    else:
+        try:
+            uptime_s = int(raw_uptime)
+            uptime_hrs = f"{uptime_s // 3600}h {(uptime_s % 3600) // 60}m"
+        except (ValueError, TypeError):
+            uptime_hrs = "N/A"
 
 
     target = diag.get("_target") or {}
@@ -1110,7 +1125,7 @@ def _normalize_argv(argv: list[str]) -> list[str]:
         elif arg in ("-R", "--router") and i + 1 < len(pass_norm):
             global_args.extend(["--router", pass_norm[i + 1]])
             i += 2
-        elif arg in ("--json", "--password-stdin", "--ssl", "--https"):
+        elif arg in ("--json", "--password-stdin", "--ssl", "--https", "--unmask"):
             global_args.append(arg)
             i += 1
         elif arg in ("-H", "--host", "-u", "--user", "--timeout", "--fields") and i + 1 < len(pass_norm):
@@ -1173,6 +1188,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--password-stdin",
         action="store_true",
         help="Read password from standard input (stdin)",
+    )
+    parser.add_argument(
+        "--unmask",
+        action="store_true",
+        help="Disable automatic secret redaction in output (use with care)",
     )
     parser.add_argument(
         "--json",
@@ -1601,12 +1621,13 @@ KEEN_PROJECTION_MAP: dict[str, list[str]] = {
 
 
 def main() -> None:
-    global _CURRENT_FIELDS
+    global _CURRENT_FIELDS, _UNMASK
     _load_env_file()
     parser = build_parser()
     normalized_argv = _normalize_argv(sys.argv[1:])
     args = parser.parse_args(normalized_argv)
     _CURRENT_FIELDS = getattr(args, "fields", None)
+    _UNMASK = getattr(args, "unmask", False)
 
     registry = DeviceRegistry(service="keentool")
     _bootstrap_default_registry(registry)
@@ -1782,11 +1803,22 @@ def main() -> None:
                 print(f"Error: Invalid JSON payload: {err}", file=sys.stderr)
                 sys.exit(1)
 
+            try:
+                assert_no_redacted(payload, operation=f"rci post {args.path}")
+            except (ToolError, ValueError) as err:
+                print(f"Error: {err}", file=sys.stderr)
+                sys.exit(ExitCode.VALIDATION_ERROR)
+
             res = client.post(args.path, data=payload)
             _output(res, raw_json=args.json)
 
         elif args.command == "cmd":
             full_cmd = " ".join(args.cli_command)
+            try:
+                assert_no_redacted(full_cmd, operation="rci cmd")
+            except (ToolError, ValueError) as err:
+                print(f"Error: {err}", file=sys.stderr)
+                sys.exit(ExitCode.VALIDATION_ERROR)
             res = client.cmd(full_cmd)
             _output(res, raw_json=args.json)
 
@@ -1873,6 +1905,13 @@ def main() -> None:
                 if not iss.get("target"):
                     iss["target"] = target_key
 
+            # Reconcile suppressions (auto-clear healed suppressions on cold/all cadence)
+            _, healed_supps = supp_mgr.reconcile(
+                raw_issues,
+                inspected_targets=[target_key],
+                auto_clear=(cadence != "hot"),
+            )
+
             # Partition into active and suppressed
             active_issues, suppressed_issues = supp_mgr.partition(raw_issues)
 
@@ -1890,6 +1929,14 @@ def main() -> None:
             diag["status"] = effective_status
             diag["issues"] = effective_issues
             diag["suppressed_issues"] = suppressed_issues
+            if healed_supps:
+                diag["auto_cleared_suppressions"] = [
+                    {
+                        "fingerprint": s.fingerprint,
+                        "reason": s.reason,
+                    }
+                    for s in healed_supps
+                ]
 
             is_healthy = effective_status == "ok"
             exit_code = ExitCode.PROVIDER_ERROR if effective_status == "critical" else (1 if effective_status == "warning" else 0)

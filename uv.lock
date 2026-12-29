@@ -5,12 +5,7 @@ requires-python = ">=3.11"
 [[package]]
 name = "agent-tool-base"
 version = "0.2.0"
-source = { editable = "../agent-tool-base" }
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0.0" }]
+source = { git = "https://github.com/pikerr/agent-tool-base.git?tag=v0.2.0#3f64bd950ab40edea51a9c967061fa8bccb56e8e" }
 
 [[package]]
 name = "anyio"
@@ -114,7 +109,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-tool-base", editable = "../agent-tool-base" },
+    { name = "agent-tool-base", git = "https://github.com/pikerr/agent-tool-base.git?tag=v0.2.0" },
     { name = "httpx", specifier = ">=0.28.1" },
 ]
 

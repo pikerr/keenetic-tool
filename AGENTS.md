@@ -1,4 +1,4 @@
-# Agent Guidelines for keenctl
+# Agent Guidelines for keentool
 
 ## Privacy & Security Guardrails (MANDATORY)
 
