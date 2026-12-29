@@ -123,8 +123,8 @@ def _bootstrap_default_registry(registry: DeviceRegistry) -> None:
     env_host = os.getenv("KEENETIC_HOST")
     env_user = os.getenv("KEENETIC_USER", "admin")
     if env_host:
-        p_name = "relay" if "relay" in env_host.lower() else "default"
-        aliases = ["relay", "extra", "10.122"] if p_name == "relay" else ["default"]
+        p_name = "default"
+        aliases = ["default"]
         profile = DeviceProfile(
             name=p_name,
             host=env_host,
@@ -1153,7 +1153,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--router",
         "-R",
         default=None,
-        help="Target router profile name or alias (e.g. site-110, relay, @110)",
+        help="Target router profile name or alias (e.g. home, office, @home)",
     )
     parser.add_argument(
         "--host",
@@ -1569,9 +1569,9 @@ def build_parser() -> argparse.ArgumentParser:
     router_use_p.add_argument("target", help="Router profile name or alias to activate")
 
     router_add_p = router_sub.add_parser("add", help="Add or update a router profile")
-    router_add_p.add_argument("name", help="Profile name (e.g. site-110, relay)")
+    router_add_p.add_argument("name", help="Profile name (e.g. home, office)")
     router_add_p.add_argument("target_host", nargs="?", default=None, help="Router IP, domain, or URL")
-    router_add_p.add_argument("--aliases", "-a", default="", help="Comma-separated aliases (e.g. 110,10.110)")
+    router_add_p.add_argument("--aliases", "-a", default="", help="Comma-separated aliases (e.g. home,main)")
     router_add_p.add_argument("--description", "-d", default="", help="Profile description")
     router_add_p.add_argument("--active", action="store_true", help="Set as active profile immediately")
 
@@ -1709,7 +1709,7 @@ def main() -> None:
         elif action == "add":
             host_val = getattr(args, "target_host", None) or getattr(args, "host", None)
             if not host_val:
-                print("Error: Router host is required (e.g. 'keen router add site-110 10.110.1.1')", file=sys.stderr)
+                print("Error: Router host is required (e.g. 'keentool router add home 192.168.1.1')", file=sys.stderr)
                 sys.exit(ExitCode.VALIDATION_ERROR)
             aliases = [a.strip() for a in args.aliases.split(",") if a.strip()]
             user_val = getattr(args, "user", None) or "admin"

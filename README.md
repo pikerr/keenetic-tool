@@ -1,11 +1,6 @@
 # keenetic-tool (`keentool` / `kt`)
 
-> Lightweight, zero-daemon CLI control plane and agent skill for KeeneticOS routers (RCI HTTP API), implementing the [Agentic Tool Manifest](https://github.com/pikerr/agentic-tool-manifest).
-
-```
-       [ o   o ]
-    t ───[●]─[●]─── l
-```
+> Lightweight, zero-daemon CLI control plane and agent skill for Keenetic & Netcraze routers (KeeneticOS RCI HTTP API).
 
 ---
 

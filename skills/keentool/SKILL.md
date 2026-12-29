@@ -12,8 +12,8 @@ Use `keentool` to inspect and manage Keenetic/Netcraze routers over KeeneticOS R
 ## Authentication & Multi-Router Profiles
 
 Credentials resolve in cascade: ENV (`KEENETIC_HOST`, `KEENETIC_USER`, `KEENETIC_PASSWORD`, `KEENETIC_SSL`) -> Keyring / `0600` credentials store -> `.env` / `~/.config/keentool/.env`.
-- Target any router by `@alias` prefix: `keentool @110 diag --json`, `keentool @relay info --json`.
-- Explicit selector: `keentool -R site-110 info --json`.
+- Target any router by `@alias` prefix: `keentool @home diag --json`, `keentool @office info --json`.
+- Explicit selector: `keentool -R office info --json`.
 - Manage registry (`~/.config/keentool/routers.json`): `keentool router list|use|add|rm`.
 
 ## Agent Operational Protocol (MANDATORY)

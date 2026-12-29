@@ -1,4 +1,4 @@
-# Domain Model: keenctl
+# Domain Model: keentool
 
 A lightweight, machine-friendly control plane (CLI and Python client) for Keenetic routers powered by KeeneticOS RCI.
 
@@ -21,7 +21,7 @@ The router session lifetime is 300 seconds (5 minutes), refreshed on each incomi
 ### Running-Config vs Startup-Config
 - **Running-Config**: Active configuration in router RAM. Discarded upon reboot.
 - **Startup-Config**: Persistent configuration in flash storage.
-- **Safe-by-default rule**: `keenctl` modifies *only* `running-config`. Mutations are discarded on reboot unless an explicit `save` command is called by the operator.
+- **Safe-by-default rule**: `keentool` modifies *only* `running-config`. Mutations are discarded on reboot unless an explicit `save` command is called by the operator.
 
 ### Silent False Success
 A quirk of Keenetic RCI where sending unknown fields or syntax errors returns HTTP 200 with an empty JSON object `{}` without applying changes. Mutations require read-back verification or status inspection.
