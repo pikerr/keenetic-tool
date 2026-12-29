@@ -5,7 +5,7 @@ requires-python = ">=3.11"
 [[package]]
 name = "agent-tool-base"
 version = "0.2.0"
-source = { git = "https://github.com/pikerr/agent-tool-base.git?tag=v0.2.0#3f64bd950ab40edea51a9c967061fa8bccb56e8e" }
+source = { git = "https://github.com/pikerr/agent-tool-base.git?tag=v0.2.0#b3fab6f1c13736d13d5a10808772c22f9112ac4b" }
 
 [[package]]
 name = "anyio"
